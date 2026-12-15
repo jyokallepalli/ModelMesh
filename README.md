@@ -11,7 +11,7 @@ key is needed.
 - [x] Stage 2: timeouts and retries
 - [x] Stage 3: routing across two providers
 - [x] Stage 4: failover and circuit breaker
-- [ ] Stage 5: rate limiting and cache
+- [x] Stage 5: rate limiting and cache
 - [ ] Stage 6: metrics
 - [ ] Stage 7: load test and measured results
 
@@ -22,30 +22,59 @@ mvnw.cmd spring-boot:run
 ```
 
 ```
-curl -X POST http://localhost:8080/v1/chat -H "Content-Type: application/json" -d "{\"prompt\":\"hello\"}"
+curl -X POST http://localhost:8080/v1/chat -H "Content-Type: application/json" -d "{\"prompt\":\"hello\",\"clientId\":\"alice\"}"
 ```
 
 Response:
 
 ```json
-{"text":"[mock-a] echo: hello","provider":"mock-a","latencyMs":52,"attempts":1,"failovers":0}
+{"text":"[mock-a] echo: hello","provider":"mock-a","latencyMs":52,"attempts":1,"failovers":0,"cache":"miss"}
 ```
 
-- `provider`: who answered
-- `attempts`: tries needed on that provider
-- `failovers`: providers passed over (failed, or circuit open) before this one answered
+| Field | Meaning |
+|---|---|
+| `provider` | who answered |
+| `attempts` | tries needed on that provider (0 for a cache hit) |
+| `failovers` | providers passed over (failed, or circuit open) before this one answered |
+| `cache` | `hit`, `miss`, `coalesced` or `bypass` (see Cache) |
 
-If every provider fails the gateway returns 502 (provider error), 503 (all circuits open) or
-504 (timeout).
+Errors are JSON with an `error` code and a `message`:
+
+| Status | `error` | When |
+|---|---|---|
+| 429 | `rate_limited` | client over its limit; `Retry-After` header and `retryAfterMs` say how long to wait |
+| 502 | `provider_error` | every provider failed |
+| 503 | `unavailable` | every provider's circuit is open |
+| 504 | `gateway_timeout` | the last provider timed out |
 
 ## How a request flows
 
-1. The router orders the providers: the preferred one first (by strategy), then the rest from
-   fastest to slowest.
-2. The gateway tries them in that order. Each provider is called with a per-attempt timeout and
-   retried with backoff (below). Every attempt also feeds that provider's circuit breaker.
-3. If a provider fails all its attempts, or its circuit is open, the gateway moves to the next
-   provider. The request fails only if every provider fails.
+1. **Rate limit.** A token bucket per `clientId` (requests without one share `anonymous`).
+2. **Cache.** An identical prompt seen recently is answered from memory, with no provider call.
+3. **Coalescing.** If an identical prompt is already being answered, the request waits for that
+   answer instead of calling a provider again.
+4. **Routing.** The router orders the providers: the preferred one first (by strategy), then the
+   rest from fastest to slowest.
+5. **Failover.** Providers are tried in that order. Each has its own timeout, retries and circuit
+   breaker. The request fails only if every provider fails.
+6. The answer is cached and returned.
+
+### Rate limiting
+
+Token bucket per client: it holds up to `capacity` tokens and gains `refill-per-second` tokens
+per second. Each request takes one, so a client can burst up to the capacity and then sustain
+the refill rate. Cache hits count too, because the limit protects the gateway itself.
+Limits are per gateway instance and `clientId` is self-declared, so this is traffic shaping,
+not authentication.
+
+### Cache
+
+In-memory, least-recently-used eviction at `max-entries`, entries expire after `ttl-seconds`,
+keyed by a SHA-256 hash of the prompt (surrounding whitespace ignored). Only successful answers
+are stored. Send `Cache-Control: no-cache` to skip the lookup and fetch a fresh answer (the
+fresh answer is stored). Identical prompts that arrive while one is in flight are coalesced into
+a single provider call (`"cache":"coalesced"`), which stops a burst of the same prompt from
+hitting the providers many times.
 
 ### Routing
 
@@ -77,25 +106,32 @@ attempt is retried with exponential backoff plus jitter:
 A provider that is down costs a few failed attempts once; after that requests skip it with no
 waiting, and it rejoins automatically after it recovers.
 
-## Try a failover
+## Try it
 
-Start the app, then in a second window:
+Cache and rate limit:
+
+```
+curl -X POST http://localhost:8080/v1/chat -H "Content-Type: application/json" -d "{\"prompt\":\"hello\",\"clientId\":\"alice\"}"
+```
+
+Run it twice: the second response says `"cache":"hit"`. Add `-H "Cache-Control: no-cache"` to get
+`"cache":"bypass"`. Send more than 10 requests in a second with different prompts and the
+extra ones return 429.
+
+Failover:
 
 ```
 curl -X POST "http://localhost:8080/admin/providers/mock-a/failure-rate?value=1.0"
 ```
 
-`mock-a` is now "down". Send requests: they keep succeeding, all answered by `mock-b`. The
-first few that the router sends to `mock-a` are slower (they burn through retries until the
-circuit opens). After that, any request that would have gone to `mock-a` is passed over at
-once (`"failovers":1`, no waiting), and the rest go straight to `mock-b` (`"failovers":0`).
-See the circuit state:
+`mock-a` is now "down". Requests keep succeeding, all answered by `mock-b`. The first few that
+the router sends to `mock-a` are slower (they burn through retries until the circuit opens).
+After that, any request that would have gone to `mock-a` is passed over at once
+(`"failovers":1`, no waiting), and the rest go straight to `mock-b` (`"failovers":0`).
 
 ```
 curl http://localhost:8080/admin/status
 ```
-
-Bring it back:
 
 ```
 curl -X POST "http://localhost:8080/admin/providers/mock-a/failure-rate?value=0.0"
@@ -107,6 +143,10 @@ The admin endpoints are for demos and load tests only. They are not authenticate
 
 | Property | Default | Meaning |
 |---|---|---|
+| `mesh.ratelimit.capacity` | `10` | burst size per client |
+| `mesh.ratelimit.refill-per-second` | `5` | sustained requests per second per client |
+| `mesh.cache.max-entries` | `1000` | most answers kept (0 disables the cache) |
+| `mesh.cache.ttl-seconds` | `300` | how long an answer stays valid |
 | `mesh.routing.strategy` | `round-robin` | default routing strategy |
 | `mesh.providers.a.name` / `.b.name` | `mock-a` / `mock-b` | provider names in responses |
 | `mesh.providers.a.latency-ms` / `.b.latency-ms` | `50` / `120` | simulated latency |

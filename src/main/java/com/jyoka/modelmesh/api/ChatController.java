@@ -1,8 +1,8 @@
 package com.jyoka.modelmesh.api;
 
-import com.jyoka.modelmesh.gateway.Gateway;
-import com.jyoka.modelmesh.gateway.GatewayResult;
+import com.jyoka.modelmesh.gateway.ChatService;
 import jakarta.validation.Valid;
+import java.util.Locale;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
@@ -12,19 +12,27 @@ import org.springframework.web.bind.annotation.RestController;
 @RestController
 @RequestMapping("/v1")
 public class ChatController {
-    private final Gateway gateway;
+    private final ChatService service;
 
-    public ChatController(Gateway gateway) {
-        this.gateway = gateway;
+    public ChatController(ChatService service) {
+        this.service = service;
     }
 
-    /** Optional header X-Route-By: "cost" or "latency" overrides the default routing strategy. */
+    /**
+     * Optional headers:
+     * X-Route-By: "cost" or "latency" overrides the default routing strategy.
+     * Cache-Control: no-cache skips the cache lookup and fetches a fresh answer.
+     */
     @PostMapping("/chat")
     public ChatResponse chat(@Valid @RequestBody ChatRequest request,
-                             @RequestHeader(value = "X-Route-By", required = false) String routeBy) {
+                             @RequestHeader(value = "X-Route-By", required = false) String routeBy,
+                             @RequestHeader(value = "Cache-Control", required = false) String cacheControl) {
+        boolean bypassCache = cacheControl != null
+                && cacheControl.toLowerCase(Locale.ROOT).contains("no-cache");
         long start = System.nanoTime();
-        GatewayResult result = gateway.handle(request, routeBy);
+        ChatService.ChatResult result = service.handle(request, routeBy, bypassCache);
         long ms = (System.nanoTime() - start) / 1_000_000;
-        return new ChatResponse(result.text(), result.provider(), ms, result.attempts(), result.failovers());
+        return new ChatResponse(result.text(), result.provider(), ms, result.attempts(),
+                result.failovers(), result.cache());
     }
 }
