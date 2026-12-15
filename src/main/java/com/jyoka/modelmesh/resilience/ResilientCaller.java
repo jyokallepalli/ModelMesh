@@ -1,6 +1,7 @@
 package com.jyoka.modelmesh.resilience;
 
 import com.jyoka.modelmesh.api.ChatRequest;
+import com.jyoka.modelmesh.provider.CircuitOpenException;
 import com.jyoka.modelmesh.provider.Provider;
 import com.jyoka.modelmesh.provider.ProviderException;
 import com.jyoka.modelmesh.provider.ProviderTimeoutException;
@@ -15,8 +16,10 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 /**
- * Calls a provider with a per-attempt timeout and retries failures with
- * exponential backoff plus jitter.
+ * Calls one provider with a per-attempt timeout and retries failures with
+ * exponential backoff plus jitter. If a circuit breaker is given, it is
+ * consulted before every attempt and fed the result of every attempt, so a
+ * provider that keeps failing stops being retried as soon as its circuit opens.
  *
  * Backoff before retry n is cap/2 + random(0, cap/2), where
  * cap = min(maxBackoffMs, initialBackoffMs * 2^(n-1)).
@@ -40,11 +43,25 @@ public class ResilientCaller implements AutoCloseable {
     }
 
     public CallResult call(Provider provider, ChatRequest request) {
+        return call(provider, request, null);
+    }
+
+    public CallResult call(Provider provider, ChatRequest request, CircuitBreaker breaker) {
         ProviderException last = null;
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            if (breaker != null && !breaker.allowRequest()) {
+                throw new CircuitOpenException(provider.name() + " circuit is open");
+            }
             try {
-                return new CallResult(callOnce(provider, request), attempt);
+                String text = callOnce(provider, request);
+                if (breaker != null) {
+                    breaker.recordSuccess();
+                }
+                return new CallResult(text, attempt);
             } catch (ProviderException e) {
+                if (breaker != null) {
+                    breaker.recordFailure();
+                }
                 last = e;
                 if (attempt < maxAttempts) {
                     backoff(attempt);

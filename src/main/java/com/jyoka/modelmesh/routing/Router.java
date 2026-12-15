@@ -1,6 +1,7 @@
 package com.jyoka.modelmesh.routing;
 
 import com.jyoka.modelmesh.provider.Provider;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
@@ -18,6 +19,9 @@ import org.springframework.stereotype.Component;
  * before the fastest wins.
  *
  * A request can override the default strategy with routeBy = "cost" or "latency".
+ *
+ * candidates() returns the preferred provider first, then the others from
+ * fastest to slowest, which is the order the gateway fails over in.
  */
 @Component
 public class Router {
@@ -52,6 +56,22 @@ public class Router {
                     .min(Comparator.comparingDouble(p -> latencyEwma(p.name())))
                     .orElseThrow();
         };
+    }
+
+    /** Preferred provider first, then the rest by observed latency (fastest first). */
+    public List<Provider> candidates(String routeBy) {
+        Provider first = choose(routeBy);
+        List<Provider> ordered = new ArrayList<>();
+        ordered.add(first);
+        providers.stream()
+                .filter(p -> !p.name().equals(first.name()))
+                .sorted(Comparator.comparingDouble(p -> latencyEwma(p.name())))
+                .forEach(ordered::add);
+        return ordered;
+    }
+
+    public List<Provider> providers() {
+        return providers;
     }
 
     public void recordLatency(String providerName, long latencyMs) {

@@ -3,8 +3,10 @@ package com.jyoka.modelmesh.api;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.jyoka.modelmesh.gateway.Gateway;
 import com.jyoka.modelmesh.provider.MockProvider;
 import com.jyoka.modelmesh.provider.ProviderException;
+import com.jyoka.modelmesh.resilience.CircuitBreakers;
 import com.jyoka.modelmesh.resilience.ResilientCaller;
 import com.jyoka.modelmesh.routing.Router;
 import jakarta.validation.Validation;
@@ -16,18 +18,18 @@ import org.junit.jupiter.api.Test;
 
 class ChatControllerTest {
 
-    private static ChatController controller(ResilientCaller caller, String strategy,
-                                             double failureRateA) {
+    private static ChatController controller(ResilientCaller caller, double failureRateA,
+                                             double failureRateB) {
         Router router = new Router(List.of(
                 new MockProvider("mock-a", 0, failureRateA, 1.0),
-                new MockProvider("mock-b", 0, 0.0, 0.5)), strategy);
-        return new ChatController(router, caller);
+                new MockProvider("mock-b", 0, failureRateB, 0.5)), "round-robin");
+        return new ChatController(new Gateway(router, caller, new CircuitBreakers(5, 60_000)));
     }
 
     @Test
     void returnsProviderAnswerWithMetadata() {
         try (ResilientCaller caller = new ResilientCaller(1000, 3, 1, 10)) {
-            ChatController controller = controller(caller, "round-robin", 0.0);
+            ChatController controller = controller(caller, 0.0, 0.0);
 
             ChatResponse response = controller.chat(new ChatRequest("hello", "client-1"), null);
 
@@ -35,13 +37,14 @@ class ChatControllerTest {
             assertThat(response.provider()).isEqualTo("mock-a");
             assertThat(response.latencyMs()).isGreaterThanOrEqualTo(0);
             assertThat(response.attempts()).isEqualTo(1);
+            assertThat(response.failovers()).isZero();
         }
     }
 
     @Test
     void spreadsRequestsAcrossBothProviders() {
         try (ResilientCaller caller = new ResilientCaller(1000, 3, 1, 10)) {
-            ChatController controller = controller(caller, "round-robin", 0.0);
+            ChatController controller = controller(caller, 0.0, 0.0);
 
             Map<String, Integer> counts = new HashMap<>();
             for (int i = 0; i < 10; i++) {
@@ -56,7 +59,7 @@ class ChatControllerTest {
     @Test
     void routesToTheCheaperProviderWhenAsked() {
         try (ResilientCaller caller = new ResilientCaller(1000, 3, 1, 10)) {
-            ChatController controller = controller(caller, "round-robin", 0.0);
+            ChatController controller = controller(caller, 0.0, 0.0);
 
             for (int i = 0; i < 4; i++) {
                 assertThat(controller.chat(new ChatRequest("hi", null), "cost").provider())
@@ -66,15 +69,25 @@ class ChatControllerTest {
     }
 
     @Test
-    void failsWhenTheChosenProviderFailsOnEveryAttempt() {
+    void failsOverWhenTheFirstChoiceIsDown() {
         try (ResilientCaller caller = new ResilientCaller(1000, 3, 1, 10)) {
-            // mock-a always fails; round-robin sends the first request to mock-a.
-            // (Failover to mock-b arrives in Stage 4.)
-            ChatController controller = controller(caller, "round-robin", 1.0);
+            ChatController controller = controller(caller, 1.0, 0.0);
+
+            ChatResponse response = controller.chat(new ChatRequest("hello", null), null);
+
+            assertThat(response.provider()).isEqualTo("mock-b");
+            assertThat(response.failovers()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void failsOnlyWhenEveryProviderFails() {
+        try (ResilientCaller caller = new ResilientCaller(1000, 3, 1, 10)) {
+            ChatController controller = controller(caller, 1.0, 1.0);
 
             assertThatThrownBy(() -> controller.chat(new ChatRequest("hello", null), null))
                     .isInstanceOf(ProviderException.class)
-                    .hasMessageContaining("after 3 attempts");
+                    .hasMessageContaining("all providers failed");
         }
     }
 

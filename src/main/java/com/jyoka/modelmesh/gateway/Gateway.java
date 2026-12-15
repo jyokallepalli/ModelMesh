@@ -1,0 +1,64 @@
+package com.jyoka.modelmesh.gateway;
+
+import com.jyoka.modelmesh.api.ChatRequest;
+import com.jyoka.modelmesh.provider.CircuitOpenException;
+import com.jyoka.modelmesh.provider.Provider;
+import com.jyoka.modelmesh.provider.ProviderException;
+import com.jyoka.modelmesh.provider.ProviderTimeoutException;
+import com.jyoka.modelmesh.resilience.CallResult;
+import com.jyoka.modelmesh.resilience.CircuitBreakers;
+import com.jyoka.modelmesh.resilience.ResilientCaller;
+import com.jyoka.modelmesh.routing.Router;
+import java.util.ArrayList;
+import java.util.List;
+import org.springframework.stereotype.Component;
+
+/**
+ * Orchestrates one request: ask the router for an ordered list of providers,
+ * then try them in turn. Each provider gets its own timeout, retries and
+ * circuit breaker (inside ResilientCaller). If a provider fails or its circuit
+ * is open, the next one is tried, so one provider going down does not fail
+ * the request as long as another one is healthy.
+ */
+@Component
+public class Gateway {
+    private final Router router;
+    private final ResilientCaller caller;
+    private final CircuitBreakers breakers;
+
+    public Gateway(Router router, ResilientCaller caller, CircuitBreakers breakers) {
+        this.router = router;
+        this.caller = caller;
+        this.breakers = breakers;
+    }
+
+    public GatewayResult handle(ChatRequest request, String routeBy) {
+        List<Provider> candidates = router.candidates(routeBy);
+        List<String> failures = new ArrayList<>();
+        ProviderException lastRealFailure = null;
+
+        for (int i = 0; i < candidates.size(); i++) {
+            Provider provider = candidates.get(i);
+            long start = System.nanoTime();
+            try {
+                CallResult result = caller.call(provider, request, breakers.forProvider(provider.name()));
+                router.recordLatency(provider.name(), (System.nanoTime() - start) / 1_000_000);
+                return new GatewayResult(result.text(), provider.name(), result.attempts(), i);
+            } catch (CircuitOpenException e) {
+                failures.add(e.getMessage());
+            } catch (ProviderException e) {
+                failures.add(e.getMessage());
+                lastRealFailure = e;
+            }
+        }
+
+        String message = "all providers failed: " + String.join("; ", failures);
+        if (lastRealFailure == null) {
+            throw new CircuitOpenException(message);
+        }
+        if (lastRealFailure instanceof ProviderTimeoutException) {
+            throw new ProviderTimeoutException(message);
+        }
+        throw new ProviderException(message);
+    }
+}

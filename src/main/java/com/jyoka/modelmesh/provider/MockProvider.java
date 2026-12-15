@@ -5,13 +5,14 @@ import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * Fake provider so the gateway runs and is testable with no API key.
- * Latency, failure rate and cost are configurable. Instances are created
- * in {@link ProvidersConfig}.
+ * Latency, failure rate and cost are configurable. The failure rate can be
+ * changed while running (see AdminController) to simulate an outage.
+ * Instances are created in {@link ProvidersConfig}.
  */
 public class MockProvider implements Provider {
     private final String name;
     private final long latencyMs;
-    private final double failureRate;
+    private volatile double failureRate;
     private final double cost;
 
     public MockProvider(String name, long latencyMs, double failureRate) {
@@ -33,6 +34,14 @@ public class MockProvider implements Provider {
     @Override
     public double costPerRequest() {
         return cost;
+    }
+
+    public double failureRate() {
+        return failureRate;
+    }
+
+    public void setFailureRate(double failureRate) {
+        this.failureRate = failureRate;
     }
 
     @Override
