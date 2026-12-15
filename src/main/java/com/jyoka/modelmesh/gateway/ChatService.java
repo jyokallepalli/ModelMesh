@@ -2,12 +2,17 @@ package com.jyoka.modelmesh.gateway;
 
 import com.jyoka.modelmesh.api.ChatRequest;
 import com.jyoka.modelmesh.cache.ResponseCache;
+import com.jyoka.modelmesh.metrics.Metrics;
+import com.jyoka.modelmesh.provider.CircuitOpenException;
 import com.jyoka.modelmesh.provider.ProviderException;
+import com.jyoka.modelmesh.provider.ProviderTimeoutException;
+import com.jyoka.modelmesh.ratelimit.RateLimitExceededException;
 import com.jyoka.modelmesh.ratelimit.RateLimiter;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 /**
@@ -20,7 +25,8 @@ import org.springframework.stereotype.Component;
  *   4. otherwise call the gateway (routing, retries, failover), cache the answer
  *
  * Only successful answers are cached. A request with Cache-Control: no-cache
- * skips steps 2 and 3 but still stores its fresh answer.
+ * skips steps 2 and 3 but still stores its fresh answer. Every request is
+ * counted in the metrics, with its outcome and (for successes) its latency.
  */
 @Component
 public class ChatService {
@@ -31,16 +37,36 @@ public class ChatService {
     private final RateLimiter rateLimiter;
     private final ResponseCache cache;
     private final Gateway gateway;
+    private final Metrics metrics;
     private final ConcurrentHashMap<String, CompletableFuture<GatewayResult>> inFlight =
             new ConcurrentHashMap<>();
 
     public ChatService(RateLimiter rateLimiter, ResponseCache cache, Gateway gateway) {
+        this(rateLimiter, cache, gateway, new Metrics());
+    }
+
+    @Autowired
+    public ChatService(RateLimiter rateLimiter, ResponseCache cache, Gateway gateway, Metrics metrics) {
         this.rateLimiter = rateLimiter;
         this.cache = cache;
         this.gateway = gateway;
+        this.metrics = metrics;
     }
 
     public ChatResult handle(ChatRequest request, String routeBy, boolean bypassCache) {
+        long start = System.nanoTime();
+        try {
+            ChatResult result = process(request, routeBy, bypassCache);
+            metrics.requestSucceeded(result.cache(), result.provider(), result.attempts(),
+                    result.failovers(), (System.nanoTime() - start) / 1_000_000);
+            return result;
+        } catch (RuntimeException e) {
+            metrics.requestFailed(outcomeOf(e));
+            throw e;
+        }
+    }
+
+    private ChatResult process(ChatRequest request, String routeBy, boolean bypassCache) {
         rateLimiter.check(request.clientId());
         String key = ResponseCache.keyFor(request.prompt());
 
@@ -91,6 +117,22 @@ public class ChatService {
             }
             throw new ProviderException("identical request failed: " + e.getCause());
         }
+    }
+
+    private static String outcomeOf(RuntimeException e) {
+        if (e instanceof RateLimitExceededException) {
+            return "rate_limited";
+        }
+        if (e instanceof ProviderTimeoutException) {
+            return "timeout";
+        }
+        if (e instanceof CircuitOpenException) {
+            return "circuit_open";
+        }
+        if (e instanceof ProviderException) {
+            return "provider_error";
+        }
+        return "error";
     }
 
     private static ChatResult from(GatewayResult result, String cacheStatus) {

@@ -1,0 +1,206 @@
+package com.jyoka.modelmesh.metrics;
+
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.StringJoiner;
+import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.LongAdder;
+import org.springframework.stereotype.Component;
+
+/**
+ * The gateway's metrics: counters plus latency histograms, kept in memory with no
+ * external dependency, and rendered in the Prometheus text format.
+ *
+ * Request metrics (recorded once per request):
+ *   outcome: success, rate_limited, provider_error, timeout, circuit_open, error
+ *   cache:   hit, miss, coalesced, bypass (none for failed requests)
+ *   latency: end-to-end latency of successful requests
+ *
+ * Provider metrics (recorded per provider tried):
+ *   result: success, failure (all retries used up), circuit_open (call rejected by the breaker)
+ *   latency: of successful provider calls
+ */
+@Component
+public class Metrics {
+
+    private record RequestKey(String outcome, String cache, String provider) {}
+
+    private record CallKey(String provider, String result) {}
+
+    private static final long[] BOUNDS_MS = {5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000};
+
+    private final ConcurrentHashMap<RequestKey, LongAdder> requests = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<CallKey, LongAdder> providerCalls = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, LatencyHistogram> providerLatency = new ConcurrentHashMap<>();
+    private final LatencyHistogram requestLatency = new LatencyHistogram();
+    private final LongAdder failovers = new LongAdder();
+    private final LongAdder retries = new LongAdder();
+
+    // ---- recording ----
+
+    public void requestSucceeded(String cache, String provider, int attempts, int failoverCount,
+                                 long latencyMs) {
+        requests.computeIfAbsent(new RequestKey("success", cache, provider), k -> new LongAdder())
+                .increment();
+        failovers.add(failoverCount);
+        retries.add(Math.max(0, attempts - 1));
+        requestLatency.record(latencyMs);
+    }
+
+    public void requestFailed(String outcome) {
+        requests.computeIfAbsent(new RequestKey(outcome, "none", "none"), k -> new LongAdder())
+                .increment();
+    }
+
+    public void providerCall(String provider, String result, long latencyMs) {
+        providerCalls.computeIfAbsent(new CallKey(provider, result), k -> new LongAdder()).increment();
+        if (result.equals("success")) {
+            providerLatency.computeIfAbsent(provider, k -> new LatencyHistogram()).record(latencyMs);
+        }
+    }
+
+    public void reset() {
+        requests.clear();
+        providerCalls.clear();
+        providerLatency.clear();
+        requestLatency.reset();
+        failovers.reset();
+        retries.reset();
+    }
+
+    // ---- reading ----
+
+    public long totalRequests() {
+        return requests.values().stream().mapToLong(LongAdder::sum).sum();
+    }
+
+    public Map<String, Long> requestsByOutcome() {
+        Map<String, Long> out = new TreeMap<>();
+        requests.forEach((key, count) -> out.merge(key.outcome(), count.sum(), Long::sum));
+        return out;
+    }
+
+    /** Successful requests by cache status. */
+    public Map<String, Long> requestsByCache() {
+        Map<String, Long> out = new TreeMap<>();
+        requests.forEach((key, count) -> {
+            if (key.outcome().equals("success")) {
+                out.merge(key.cache(), count.sum(), Long::sum);
+            }
+        });
+        return out;
+    }
+
+    /** Successful requests by the provider that answered. */
+    public Map<String, Long> requestsByProvider() {
+        Map<String, Long> out = new TreeMap<>();
+        requests.forEach((key, count) -> {
+            if (key.outcome().equals("success")) {
+                out.merge(key.provider(), count.sum(), Long::sum);
+            }
+        });
+        return out;
+    }
+
+    public long failovers() {
+        return failovers.sum();
+    }
+
+    public long retries() {
+        return retries.sum();
+    }
+
+    public LatencySummary requestLatency() {
+        return requestLatency.summary();
+    }
+
+    /** provider -> result -> count */
+    public Map<String, Map<String, Long>> providerCallCounts() {
+        Map<String, Map<String, Long>> out = new TreeMap<>();
+        providerCalls.forEach((key, count) ->
+                out.computeIfAbsent(key.provider(), p -> new LinkedHashMap<>()).put(key.result(), count.sum()));
+        return out;
+    }
+
+    public LatencySummary providerLatency(String provider) {
+        LatencyHistogram histogram = providerLatency.get(provider);
+        return histogram == null ? new LatencyHistogram().summary() : histogram.summary();
+    }
+
+    // ---- Prometheus text format ----
+
+    public void writePrometheus(StringBuilder out) {
+        out.append("# HELP mesh_requests_total Requests by outcome, cache status and answering provider.\n");
+        out.append("# TYPE mesh_requests_total counter\n");
+        requests.entrySet().stream()
+                .sorted(Comparator.comparing((Map.Entry<RequestKey, LongAdder> e) -> e.getKey().outcome())
+                        .thenComparing(e -> e.getKey().cache())
+                        .thenComparing(e -> e.getKey().provider()))
+                .forEach(e -> line(out, "mesh_requests_total",
+                        labels("outcome", e.getKey().outcome(), "cache", e.getKey().cache(),
+                                "provider", e.getKey().provider()),
+                        e.getValue().sum()));
+
+        out.append("# HELP mesh_failovers_total Providers passed over before one answered.\n");
+        out.append("# TYPE mesh_failovers_total counter\n");
+        line(out, "mesh_failovers_total", "", failovers.sum());
+
+        out.append("# HELP mesh_retries_total Extra attempts made on a provider after a failure.\n");
+        out.append("# TYPE mesh_retries_total counter\n");
+        line(out, "mesh_retries_total", "", retries.sum());
+
+        out.append("# HELP mesh_request_duration_seconds End-to-end latency of successful requests.\n");
+        out.append("# TYPE mesh_request_duration_seconds histogram\n");
+        histogramSeries(out, "mesh_request_duration_seconds", "", requestLatency);
+
+        out.append("# HELP mesh_provider_calls_total Calls per provider by result "
+                + "(success, failure, circuit_open).\n");
+        out.append("# TYPE mesh_provider_calls_total counter\n");
+        providerCalls.entrySet().stream()
+                .sorted(Comparator.comparing((Map.Entry<CallKey, LongAdder> e) -> e.getKey().provider())
+                        .thenComparing(e -> e.getKey().result()))
+                .forEach(e -> line(out, "mesh_provider_calls_total",
+                        labels("provider", e.getKey().provider(), "result", e.getKey().result()),
+                        e.getValue().sum()));
+
+        out.append("# HELP mesh_provider_duration_seconds Latency of successful provider calls.\n");
+        out.append("# TYPE mesh_provider_duration_seconds histogram\n");
+        new TreeMap<>(providerLatency).forEach((provider, histogram) ->
+                histogramSeries(out, "mesh_provider_duration_seconds", labels("provider", provider), histogram));
+    }
+
+    public static String escapeLabel(String value) {
+        return value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n");
+    }
+
+    private static String labels(String... keyValuePairs) {
+        StringJoiner joined = new StringJoiner(",");
+        for (int i = 0; i < keyValuePairs.length; i += 2) {
+            joined.add(keyValuePairs[i] + "=\"" + escapeLabel(keyValuePairs[i + 1]) + "\"");
+        }
+        return joined.toString();
+    }
+
+    private static void line(StringBuilder out, String name, String labels, Object value) {
+        out.append(name);
+        if (!labels.isEmpty()) {
+            out.append('{').append(labels).append('}');
+        }
+        out.append(' ').append(value).append('\n');
+    }
+
+    private static void histogramSeries(StringBuilder out, String name, String baseLabels,
+                                        LatencyHistogram histogram) {
+        String prefix = baseLabels.isEmpty() ? "" : baseLabels + ",";
+        for (long bound : BOUNDS_MS) {
+            line(out, name + "_bucket", prefix + "le=\"" + (bound / 1000.0) + "\"",
+                    histogram.countAtMost(bound));
+        }
+        long total = Math.max(histogram.count(), histogram.countAtMost(BOUNDS_MS[BOUNDS_MS.length - 1]));
+        line(out, name + "_bucket", prefix + "le=\"+Inf\"", total);
+        line(out, name + "_sum", baseLabels, histogram.sumMs() / 1000.0);
+        line(out, name + "_count", baseLabels, total);
+    }
+}

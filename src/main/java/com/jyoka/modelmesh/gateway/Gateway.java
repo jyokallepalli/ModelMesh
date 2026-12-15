@@ -1,6 +1,7 @@
 package com.jyoka.modelmesh.gateway;
 
 import com.jyoka.modelmesh.api.ChatRequest;
+import com.jyoka.modelmesh.metrics.Metrics;
 import com.jyoka.modelmesh.provider.CircuitOpenException;
 import com.jyoka.modelmesh.provider.Provider;
 import com.jyoka.modelmesh.provider.ProviderException;
@@ -11,6 +12,7 @@ import com.jyoka.modelmesh.resilience.ResilientCaller;
 import com.jyoka.modelmesh.routing.Router;
 import java.util.ArrayList;
 import java.util.List;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 /**
@@ -19,17 +21,28 @@ import org.springframework.stereotype.Component;
  * circuit breaker (inside ResilientCaller). If a provider fails or its circuit
  * is open, the next one is tried, so one provider going down does not fail
  * the request as long as another one is healthy.
+ *
+ * Every provider tried is counted in the metrics as success, failure (retries
+ * used up) or circuit_open (rejected by the breaker, including when the circuit
+ * opened during the call).
  */
 @Component
 public class Gateway {
     private final Router router;
     private final ResilientCaller caller;
     private final CircuitBreakers breakers;
+    private final Metrics metrics;
 
     public Gateway(Router router, ResilientCaller caller, CircuitBreakers breakers) {
+        this(router, caller, breakers, new Metrics());
+    }
+
+    @Autowired
+    public Gateway(Router router, ResilientCaller caller, CircuitBreakers breakers, Metrics metrics) {
         this.router = router;
         this.caller = caller;
         this.breakers = breakers;
+        this.metrics = metrics;
     }
 
     public GatewayResult handle(ChatRequest request, String routeBy) {
@@ -42,11 +55,15 @@ public class Gateway {
             long start = System.nanoTime();
             try {
                 CallResult result = caller.call(provider, request, breakers.forProvider(provider.name()));
-                router.recordLatency(provider.name(), (System.nanoTime() - start) / 1_000_000);
+                long ms = (System.nanoTime() - start) / 1_000_000;
+                router.recordLatency(provider.name(), ms);
+                metrics.providerCall(provider.name(), "success", ms);
                 return new GatewayResult(result.text(), provider.name(), result.attempts(), i);
             } catch (CircuitOpenException e) {
+                metrics.providerCall(provider.name(), "circuit_open", 0);
                 failures.add(e.getMessage());
             } catch (ProviderException e) {
+                metrics.providerCall(provider.name(), "failure", (System.nanoTime() - start) / 1_000_000);
                 failures.add(e.getMessage());
                 lastRealFailure = e;
             }

@@ -12,7 +12,7 @@ key is needed.
 - [x] Stage 3: routing across two providers
 - [x] Stage 4: failover and circuit breaker
 - [x] Stage 5: rate limiting and cache
-- [ ] Stage 6: metrics
+- [x] Stage 6: metrics
 - [ ] Stage 7: load test and measured results
 
 ## Run
@@ -106,6 +106,38 @@ attempt is retried with exponential backoff plus jitter:
 A provider that is down costs a few failed attempts once; after that requests skip it with no
 waiting, and it rejoins automatically after it recovers.
 
+## Metrics
+
+Metrics are collected in memory (no extra dependency) and exposed three ways:
+
+| Endpoint | What |
+|---|---|
+| `GET /metrics` | Prometheus text format, ready for Prometheus and Grafana to scrape |
+| `GET /admin/metrics` | the same numbers as JSON, with p50, p95 and p99 worked out |
+| `POST /admin/metrics/reset` | zero the counters (use between load-test runs) |
+
+```
+curl http://localhost:8080/admin/metrics
+```
+
+What is measured:
+
+| Metric | Meaning |
+|---|---|
+| `mesh_requests_total{outcome,cache,provider}` | requests; `outcome` is `success`, `rate_limited`, `provider_error`, `timeout`, `circuit_open` or `error` |
+| `mesh_request_duration_seconds` | histogram of end-to-end latency of successful requests |
+| `mesh_failovers_total` / `mesh_retries_total` | providers passed over / extra attempts made |
+| `mesh_provider_calls_total{provider,result}` | per provider: `success`, `failure` (retries used up) or `circuit_open` (rejected by the breaker) |
+| `mesh_provider_duration_seconds{provider}` | histogram of successful provider calls |
+| `mesh_circuit_state{provider}` | gauge: 0 closed, 1 half-open, 2 open |
+| `mesh_provider_latency_ewma_ms{provider}` | the moving average the router uses |
+| `mesh_cache_entries` | answers currently cached |
+
+Latency percentiles come from a lock-free histogram (1 ms buckets up to 1 s, 10 ms buckets up
+to 10 s), so they are accurate to 1 ms below a second and to 10 ms above. Latency covers
+successful requests only; failures are counted in `mesh_requests_total`. The metrics endpoints
+are not authenticated: for local demos and load tests.
+
 ## Try it
 
 Cache and rate limit:
@@ -132,6 +164,13 @@ After that, any request that would have gone to `mock-a` is passed over at once
 ```
 curl http://localhost:8080/admin/status
 ```
+
+```
+curl http://localhost:8080/admin/metrics
+```
+
+The metrics show `failovers`, per-provider `failure` and `circuit_open` counts, and the
+circuit state, so you can see the outage and the recovery in numbers.
 
 ```
 curl -X POST "http://localhost:8080/admin/providers/mock-a/failure-rate?value=0.0"
