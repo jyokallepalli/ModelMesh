@@ -1,15 +1,15 @@
 # ModelMesh
 
-An LLM gateway in Java 21 / Spring Boot. Apps call one API; the gateway will route across
-several model providers, fail over when one breaks, rate-limit clients, cache repeated
-requests and report metrics. Everything runs against a built-in mock provider, so no API
+An LLM gateway in Java 21 / Spring Boot. Apps call one API; the gateway routes across
+several model providers, fails over when one breaks, rate-limits clients, caches repeated
+requests and reports metrics. Everything runs against built-in mock providers, so no API
 key is needed.
 
 ## Status
 
 - [x] Stage 1: one endpoint and a mock provider
 - [x] Stage 2: timeouts and retries
-- [ ] Stage 3: routing across two providers
+- [x] Stage 3: routing across two providers
 - [ ] Stage 4: failover and circuit breaker
 - [ ] Stage 5: rate limiting and cache
 - [ ] Stage 6: metrics
@@ -31,8 +31,27 @@ Response:
 {"text":"[mock-a] echo: hello","provider":"mock-a","latencyMs":52,"attempts":1}
 ```
 
-`attempts` is how many tries the gateway needed. A request that exhausts its retries
-returns 502 (provider error) or 504 (timeout).
+`provider` is who answered. `attempts` is how many tries the gateway needed. A request that
+exhausts its retries returns 502 (provider error) or 504 (timeout).
+
+## Routing
+
+Two mock providers ship by default: `mock-a` (fast, 50 ms, cost 1.0) and `mock-b`
+(slower, 120 ms, cost 0.5). The router picks one per request:
+
+| Strategy | Behaviour |
+|---|---|
+| `round-robin` (default) | alternates providers in name order |
+| `lowest-cost` | always the cheapest provider |
+| `lowest-latency` | the provider with the lowest EWMA of observed latency (weight 0.2); each provider is tried once before the fastest wins |
+
+Set the default with `mesh.routing.strategy`. A single request can override it with a header:
+
+```
+curl -X POST http://localhost:8080/v1/chat -H "Content-Type: application/json" -H "X-Route-By: cost" -d "{\"prompt\":\"hello\"}"
+```
+
+`X-Route-By` accepts `cost` or `latency`; anything else uses the default.
 
 ## How a call is made
 
@@ -46,15 +65,15 @@ times out, the gateway waits and retries with exponential backoff plus jitter:
 
 | Property | Default | Meaning |
 |---|---|---|
-| `mesh.mock.name` | `mock-a` | provider name in responses |
-| `mesh.mock.latency-ms` | `50` | simulated latency |
-| `mesh.mock.failure-rate` | `0.0` | chance (0 to 1) that a call fails |
+| `mesh.routing.strategy` | `round-robin` | default routing strategy |
+| `mesh.providers.a.name` / `.b.name` | `mock-a` / `mock-b` | provider names in responses |
+| `mesh.providers.a.latency-ms` / `.b.latency-ms` | `50` / `120` | simulated latency |
+| `mesh.providers.a.failure-rate` / `.b.failure-rate` | `0.0` | chance (0 to 1) that a call fails |
+| `mesh.providers.a.cost` / `.b.cost` | `1.0` / `0.5` | relative price per request |
 | `mesh.resilience.timeout-ms` | `1000` | per-attempt timeout |
 | `mesh.resilience.max-attempts` | `3` | total tries, including the first |
 | `mesh.resilience.initial-backoff-ms` | `100` | backoff before the first retry |
 | `mesh.resilience.max-backoff-ms` | `2000` | upper limit on backoff |
-
-Try it: set `mesh.mock.failure-rate=0.5` and watch `attempts` go above 1.
 
 ## Test
 

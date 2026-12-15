@@ -2,30 +2,37 @@ package com.jyoka.modelmesh.provider;
 
 import com.jyoka.modelmesh.api.ChatRequest;
 import java.util.concurrent.ThreadLocalRandom;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.stereotype.Component;
 
 /**
  * Fake provider so the gateway runs and is testable with no API key.
- * Latency and failure rate are configurable (mesh.mock.* properties).
+ * Latency, failure rate and cost are configurable. Instances are created
+ * in {@link ProvidersConfig}.
  */
-@Component
 public class MockProvider implements Provider {
     private final String name;
     private final long latencyMs;
     private final double failureRate;
+    private final double cost;
 
-    public MockProvider(@Value("${mesh.mock.name:mock-a}") String name,
-                        @Value("${mesh.mock.latency-ms:50}") long latencyMs,
-                        @Value("${mesh.mock.failure-rate:0.0}") double failureRate) {
+    public MockProvider(String name, long latencyMs, double failureRate) {
+        this(name, latencyMs, failureRate, 1.0);
+    }
+
+    public MockProvider(String name, long latencyMs, double failureRate, double cost) {
         this.name = name;
         this.latencyMs = latencyMs;
         this.failureRate = failureRate;
+        this.cost = cost;
     }
 
     @Override
     public String name() {
         return name;
+    }
+
+    @Override
+    public double costPerRequest() {
+        return cost;
     }
 
     @Override
