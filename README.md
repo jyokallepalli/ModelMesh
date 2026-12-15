@@ -13,7 +13,7 @@ key is needed.
 - [x] Stage 4: failover and circuit breaker
 - [x] Stage 5: rate limiting and cache
 - [x] Stage 6: metrics
-- [ ] Stage 7: load test and measured results
+- [x] Stage 7: load test and measured results
 
 ## Run
 
@@ -137,6 +137,74 @@ Latency percentiles come from a lock-free histogram (1 ms buckets up to 1 s, 10 
 to 10 s), so they are accurate to 1 ms below a second and to 10 ms above. Latency covers
 successful requests only; failures are counted in `mesh_requests_total`. The metrics endpoints
 are not authenticated: for local demos and load tests.
+
+## Load test and failure test
+
+The load generator is a single Java file (`loadtest/LoadTest.java`), so there is nothing to install. It runs
+closed-loop workers (each sends the next request when the last one finishes), uses a unique prompt per
+request so the cache never helps, and a different `clientId` per worker. Start the gateway with the
+`loadtest` profile, which lifts the per-client rate limit:
+
+```
+mvnw.cmd spring-boot:run -Dspring-boot.run.profiles=loadtest
+```
+
+Steady load (throughput and p50/p95/p99):
+
+```
+java loadtest/LoadTest.java load --workers=32 --seconds=30 --out=loadtest/result-load.md
+```
+
+Failure test (same traffic, but `mock-a` is taken down for the middle third of the run and then restored):
+
+```
+java loadtest/LoadTest.java failure --workers=32 --seconds=30 --out=loadtest/result-failure.md
+```
+
+The failure test prints a success/failure count for every second, so you can see that requests keep
+succeeding while the provider is down. Check the circuit breaker's view of it with `GET /admin/metrics`.
+
+### Results
+
+_Measured on my laptop. The mock providers sleep for 50 ms and 120 ms._
+
+**Steady load** (32 workers, 30 s, round-robin across `mock-a` 50 ms and `mock-b` 120 ms):
+
+| | |
+|---|---|
+| Requests | 10,158, all succeeded |
+| Throughput | 339 req/s |
+| Latency p50 / p95 / p99 | 121.8 / 135.5 / 139.9 ms |
+| Max latency | 201.2 ms |
+
+**Failure test** (same load; `mock-a` is set to a 100% failure rate from second 10 to second 20):
+
+| | |
+|---|---|
+| Requests | 9,246, **0 failed** (100% success) |
+| Requests that failed over | 1,273 |
+| Latency p50 / p95 / p99 | 124.3 / 137.9 / 142.6 ms |
+| Max latency | 283.6 ms |
+| Throughput before / during / after the outage | about 338 / 250 / 340 req/s |
+
+What this shows:
+
+- Taking a provider down did not fail a single request. The circuit breaker opened after a few failed
+  attempts, and from then on traffic that would have gone to `mock-a` was sent straight to `mock-b`.
+- Throughput during the outage fell from about 338 to about 250 req/s. That is expected: all 32 workers
+  were now waiting on the slower 120 ms provider (32 / 0.12 s is about 267 req/s at best). The gateway
+  lost capacity, not correctness.
+- The slowest request (283.6 ms) happened when the outage started, when requests still burned retries
+  on `mock-a` before its circuit opened. After that, p99 stayed close to the steady-state value.
+- When `mock-a` was restored, the breaker's trial request succeeded and traffic returned to both
+  providers within a couple of seconds.
+
+Caveats: the providers are mocks that sleep, the load generator and the gateway ran on the same laptop,
+and the workers are closed-loop (they wait for each reply), so these numbers describe the gateway's
+overhead and failure handling, not real model latency.
+
+Raw output: [`loadtest/result-load.md`](loadtest/result-load.md) and
+[`loadtest/result-failure.md`](loadtest/result-failure.md).
 
 ## Try it
 
