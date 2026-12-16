@@ -14,6 +14,10 @@ key is needed.
 - [x] Stage 5: rate limiting and cache
 - [x] Stage 6: metrics
 - [x] Stage 7: load test and measured results
+- [x] Stage 8: hedged requests (tail latency)
+- [x] Stage 9: Redis-backed rate limit and cache shared by several instances
+- [x] Stage 10: Docker Compose with Prometheus and a Grafana dashboard
+- [x] Stage 11: optional real Claude provider with token and cost tracking
 
 ## Run
 
@@ -206,6 +210,109 @@ overhead and failure handling, not real model latency.
 Raw output: [`loadtest/result-load.md`](loadtest/result-load.md) and
 [`loadtest/result-failure.md`](loadtest/result-failure.md).
 
+## Hedged requests
+
+A provider that is usually fast but sometimes slow ruins p99. With hedging on, if the preferred provider has
+not answered within a delay, the gateway also sends the request to the second provider and returns whichever
+answers first. Cost: some duplicate calls (the metric `mesh_hedges_fired_total` counts them). The slower call
+is left to finish rather than cancelled, so circuit breakers and latency averages stay correct.
+
+Off by default. Turn it on with `mesh.hedge.delay-ms=150`, or at runtime:
+
+```
+curl -X POST "http://localhost:8080/admin/hedge?delayMs=150"
+```
+
+The load test can make `mock-a` slow for 5% of its calls (800 ms) and compare hedging off and on:
+
+```
+java loadtest/LoadTest.java load --slow=mock-a:0.05:800 --hedge-ms=0 --out=loadtest/result-hedge-off.md
+```
+
+```
+java loadtest/LoadTest.java load --slow=mock-a:0.05:800 --hedge-ms=150 --out=loadtest/result-hedge-on.md
+```
+
+Measured (32 workers, 30 s each, 5% of `mock-a` calls take 800 ms instead of 50 ms):
+
+| | Hedging off | Hedging on (150 ms) |
+|---|---|---|
+| Requests | 8,354, all succeeded | 9,591, all succeeded |
+| Throughput | 278 req/s | 320 req/s |
+| p50 / p95 | 123.2 / 139.1 ms | 123.3 / 139.1 ms |
+| **p99** | **811.8 ms** | **282.4 ms** |
+| Max | 821.7 ms | 299.4 ms |
+| Hedges fired | n/a | 272 (2.8% of requests), all won by the second provider |
+
+Hedging cut p99 by about 65% and left p50 and p95 unchanged. The price was 272 extra provider calls, about
+2.8% more traffic. Throughput also rose because slow calls no longer held a worker for 800 ms. Raw output:
+[`result-hedge-off.md`](loadtest/result-hedge-off.md) and [`result-hedge-on.md`](loadtest/result-hedge-on.md).
+
+## Several instances with Redis
+
+The rate limiter and cache are in memory by default, which is correct for one instance. Run two instances and
+each would keep its own limit, so a client could get double the allowance. With `mesh.redis.enabled=true`
+both live in Redis instead:
+
+- The rate limiter is a token bucket whose refill-and-take step runs as one Lua script inside Redis, so two
+  instances can never both take the last token. Redis's own clock is used, so instance clocks do not matter.
+- The cache is shared: an answer fetched by one instance is a hit on the other. Redis expires entries itself.
+- If Redis is unreachable the gateway keeps working: the limiter falls back to in-memory limits (per instance)
+  and the cache behaves as always-miss. It does not fail requests because of Redis.
+- The Redis client is about 150 lines in `redis/RedisClient.java` (RESP protocol over a socket pool), so there is
+  no extra dependency.
+
+Run the whole stack (two gateways, Redis, Prometheus, Grafana) with Docker:
+
+```
+docker compose up --build
+```
+
+Prove the limit is shared. Each gateway alone would allow a burst of 10, so 14 requests spread over both would
+all succeed if the limit were per instance. With the shared limit about 10 succeed (200) and the rest are
+rejected (429):
+
+```
+for %p in (8081 8082) do for /l %i in (1,1,7) do @curl -s -o NUL -w "%{http_code} " -X POST http://localhost:%p/v1/chat -H "Content-Type: application/json" -d "{\"prompt\":\"p%p-%i\",\"clientId\":\"shared\"}"
+```
+
+## Dashboard (Grafana)
+
+`docker compose up --build` also starts Prometheus (scrapes both gateways every 5 s) and Grafana with a
+provisioned **ModelMesh** dashboard at http://localhost:3000 (no login; local use only). Panels: requests per
+second by outcome, success rate, cache hit ratio, p50/p95/p99 latency, circuit breaker state per provider,
+provider calls by result, failovers and retries, hedged requests, provider p99 latency, tokens and spend.
+
+To watch it react, lift the rate limit and run the load and failure tests against gateway 1:
+
+```
+set RATE_CAPACITY=1000000&& set RATE_REFILL=1000000&& docker compose up --build -d
+```
+
+```
+java loadtest/LoadTest.java failure --url=http://localhost:8081 --workers=32 --seconds=60
+```
+
+## Real provider: Claude (optional)
+
+Everything above runs on mock providers. To add a real one, set your key in an environment variable (never in a
+file in the repo) and switch it on:
+
+```
+set ANTHROPIC_API_KEY=your-key-here
+```
+
+```
+mvnw.cmd spring-boot:run -Dspring-boot.run.arguments="--mesh.providers.claude.enabled=true --mesh.resilience.timeout-ms=30000"
+```
+
+The provider is called `claude`, appears in routing, failover and the circuit breaker like any other, and sends
+the prompt to Anthropic's Messages API. Raise the timeout as shown: the default 1 s suits mocks, not a real model.
+It reports token usage, and cost if you set prices (from Anthropic's pricing page) with
+`mesh.providers.claude.input-usd-per-mtok` and `.output-usd-per-mtok`: see `mesh_tokens_total` and
+`mesh_cost_usd_total` in `/metrics`, and `usage` in `/admin/metrics`. The key is only sent in the request header
+and never logged or included in error messages. The mock-based tests never call the real API.
+
 ## Try it
 
 Cache and rate limit:
@@ -265,6 +372,14 @@ The admin endpoints are for demos and load tests only. They are not authenticate
 | `mesh.resilience.max-backoff-ms` | `2000` | upper limit on backoff |
 | `mesh.breaker.failure-threshold` | `5` | consecutive failed attempts that open a circuit |
 | `mesh.breaker.open-ms` | `5000` | how long a circuit stays open before a trial call |
+| `mesh.hedge.delay-ms` | `0` | send the request to the second provider too after this many ms (0 = off) |
+| `mesh.redis.enabled` | `false` | keep the rate limit and cache in Redis (shared by instances) |
+| `mesh.redis.host` / `.port` | `localhost` / `6379` | where Redis is |
+| `mesh.providers.claude.enabled` | `false` | add the real Claude provider (needs `ANTHROPIC_API_KEY`) |
+| `mesh.providers.claude.model` | `claude-haiku-5-5` | model to call |
+| `mesh.providers.claude.max-tokens` | `512` | longest reply |
+| `mesh.providers.claude.input-usd-per-mtok` / `.output-usd-per-mtok` | `0` | token prices, to get cost figures |
+| `mesh.providers.claude.cost` | `2.0` | relative price used by cost-based routing |
 
 ## Test
 
@@ -272,7 +387,8 @@ The admin endpoints are for demos and load tests only. They are not authenticate
 mvnw.cmd clean verify
 ```
 
-CI runs the same build on every push (GitHub Actions).
+CI runs the same build on every push (GitHub Actions), with a Redis service so the Redis integration tests run.
+Those tests skip themselves when no Redis is on `localhost:6379`, so the command above works without Redis too.
 
 ## License
 

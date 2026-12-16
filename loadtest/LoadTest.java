@@ -26,6 +26,8 @@ import java.util.regex.Pattern;
  *   failure  same traffic, but mock-a is taken down for the middle third of the run
  *
  * Options: --url=http://localhost:8080 --workers=32 --seconds=30 --warmup=3 --victim=mock-a --out=file.md
+ *   --slow=mock-a:0.05:800   give mock-a a slow tail: 5% of its calls take 800 ms
+ *   --hedge-ms=150           turn hedging on with a 150 ms delay (0 = off)
  */
 public class LoadTest {
 
@@ -49,12 +51,20 @@ public class LoadTest {
         int warmup = Integer.parseInt(opt.getOrDefault("warmup", "3"));
         String victim = opt.getOrDefault("victim", "mock-a");
         String out = opt.get("out");
+        String slow = opt.get("slow");
+        String hedgeMs = opt.getOrDefault("hedge-ms", "0");
 
         HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5))
                 .executor(Executors.newVirtualThreadPerTaskExecutor()).build();
 
         // make sure the gateway is up and healthy before starting
         setFailureRate(http, url, victim, 0.0);
+        if (slow != null) {
+            String[] parts = slow.split(":");
+            postAdmin(http, url, "/admin/providers/" + parts[0] + "/slow?rate=" + parts[1] + "&ms=" + parts[2]);
+        }
+        postAdmin(http, url, "/admin/hedge?delayMs=" + hedgeMs);
+        postAdmin(http, url, "/admin/metrics/reset");
         System.out.printf("ModelMesh load test: mode=%s workers=%d seconds=%d warmup=%d url=%s%n", mode, workers, seconds, warmup, url);
 
         long startNs = System.nanoTime();
@@ -140,6 +150,11 @@ public class LoadTest {
         stop.set(true);
         for (Thread t : threads) t.join();
         setFailureRate(http, url, victim, 0.0);
+        String metricsJson = get(http, url, "/admin/metrics");
+        if (slow != null) {
+            postAdmin(http, url, "/admin/providers/" + slow.split(":")[0] + "/slow?rate=0&ms=0");
+        }
+        postAdmin(http, url, "/admin/hedge?delayMs=0");
 
         long total = ok.get() + fail.get();
         double throughput = ok.get() / (double) seconds;
@@ -152,6 +167,10 @@ public class LoadTest {
 
         StringBuilder sb = new StringBuilder();
         sb.append("### ModelMesh ").append(mode).append(" test\n\n");
+        if (slow != null) sb.append("- slow tail: ").append(slow).append(" (provider:share of calls:ms)\n");
+        sb.append("- hedging: ").append(hedgeMs.equals("0") ? "off" : "on, after " + hedgeMs + " ms").append('\n');
+        Matcher hm = Pattern.compile("\"hedges\"\\s*:\\s*\\{\"fired\"\\s*:\\s*(\\d+),\\s*\"won\"\\s*:\\s*(\\d+)").matcher(metricsJson);
+        if (hm.find() && !hedgeMs.equals("0")) sb.append("- hedges fired: ").append(hm.group(1)).append(", won by the second provider: ").append(hm.group(2)).append('\n');
         sb.append(String.format("- workers: %d, measured window: %d s (after %d s warmup)%n", workers, seconds, warmup));
         sb.append(String.format("- requests: %d  succeeded: %d  failed: %d  (%.2f%% success)%n", total, ok.get(), fail.get(), total == 0 ? 0 : 100.0 * ok.get() / total));
         sb.append(String.format("- throughput: %.0f req/s%n", throughput));
@@ -190,6 +209,21 @@ public class LoadTest {
         int idx = (int) Math.ceil(p * sorted.length) - 1;
         idx = Math.max(0, Math.min(sorted.length - 1, idx));
         return sorted[idx] / 1000.0;
+    }
+
+    static void postAdmin(HttpClient http, String url, String path) throws Exception {
+        HttpRequest r = HttpRequest.newBuilder(URI.create(url + path))
+                .timeout(Duration.ofSeconds(5)).POST(HttpRequest.BodyPublishers.noBody()).build();
+        HttpResponse<String> resp = http.send(r, HttpResponse.BodyHandlers.ofString());
+        if (resp.statusCode() != 200) {
+            System.out.println("Admin call failed: " + path + " -> HTTP " + resp.statusCode() + " " + resp.body());
+            System.exit(1);
+        }
+    }
+
+    static String get(HttpClient http, String url, String path) throws Exception {
+        HttpRequest r = HttpRequest.newBuilder(URI.create(url + path)).timeout(Duration.ofSeconds(5)).GET().build();
+        return http.send(r, HttpResponse.BodyHandlers.ofString()).body();
     }
 
     static void setFailureRate(HttpClient http, String url, String name, double value) throws Exception {

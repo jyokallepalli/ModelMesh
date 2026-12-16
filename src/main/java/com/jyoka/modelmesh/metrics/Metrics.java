@@ -37,6 +37,11 @@ public class Metrics {
     private final LatencyHistogram requestLatency = new LatencyHistogram();
     private final LongAdder failovers = new LongAdder();
     private final LongAdder retries = new LongAdder();
+    private final ConcurrentHashMap<String, LongAdder> inputTokens = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, LongAdder> outputTokens = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, LongAdder> costMicroUsd = new ConcurrentHashMap<>();
+    private final LongAdder hedgesFired = new LongAdder();
+    private final LongAdder hedgesWon = new LongAdder();
 
     // ---- recording ----
 
@@ -68,7 +73,43 @@ public class Metrics {
         requestLatency.reset();
         failovers.reset();
         retries.reset();
+        hedgesFired.reset();
+        hedgesWon.reset();
+        inputTokens.clear();
+        outputTokens.clear();
+        costMicroUsd.clear();
     }
+
+    /** Tokens used by one provider call, and what it cost in millionths of a US dollar. */
+    public void tokensUsed(String provider, long input, long output, long costMicros) {
+        inputTokens.computeIfAbsent(provider, k -> new LongAdder()).add(Math.max(0, input));
+        outputTokens.computeIfAbsent(provider, k -> new LongAdder()).add(Math.max(0, output));
+        costMicroUsd.computeIfAbsent(provider, k -> new LongAdder()).add(Math.max(0, costMicros));
+    }
+
+    /** provider -> {inputTokens, outputTokens, costUsd}, for providers that report usage. */
+    public Map<String, Map<String, Object>> usage() {
+        Map<String, Map<String, Object>> out = new TreeMap<>();
+        inputTokens.forEach((provider, in) -> {
+            Map<String, Object> entry = new java.util.LinkedHashMap<>();
+            entry.put("inputTokens", in.sum());
+            entry.put("outputTokens", outputTokens.getOrDefault(provider, new LongAdder()).sum());
+            entry.put("costUsd", costMicroUsd.getOrDefault(provider, new LongAdder()).sum() / 1_000_000.0);
+            out.put(provider, entry);
+        });
+        return out;
+    }
+
+    /** A second provider was asked because the first was slow. */
+    public void hedgeFired() {
+        hedgesFired.increment();
+    }
+
+    /** The hedged (second) provider answered first. */
+    public void hedgeWon() {
+        hedgesWon.increment();
+    }
+
 
     // ---- reading ----
 
@@ -106,6 +147,14 @@ public class Metrics {
 
     public long failovers() {
         return failovers.sum();
+    }
+
+    public long hedgesFired() {
+        return hedgesFired.sum();
+    }
+
+    public long hedgesWon() {
+        return hedgesWon.sum();
     }
 
     public long retries() {
@@ -150,6 +199,29 @@ public class Metrics {
         out.append("# HELP mesh_retries_total Extra attempts made on a provider after a failure.\n");
         out.append("# TYPE mesh_retries_total counter\n");
         line(out, "mesh_retries_total", "", retries.sum());
+
+        out.append("# HELP mesh_hedges_fired_total Requests where a second provider was asked because the first was slow.\n");
+        out.append("# TYPE mesh_hedges_fired_total counter\n");
+        line(out, "mesh_hedges_fired_total", "", hedgesFired.sum());
+
+        out.append("# HELP mesh_hedges_won_total Hedged requests where the second provider answered first.\n");
+        out.append("# TYPE mesh_hedges_won_total counter\n");
+        line(out, "mesh_hedges_won_total", "", hedgesWon.sum());
+
+        if (!inputTokens.isEmpty()) {
+            out.append("# HELP mesh_tokens_total Tokens used, as reported by the provider.\n");
+            out.append("# TYPE mesh_tokens_total counter\n");
+            new TreeMap<>(inputTokens).forEach((provider, in) -> {
+                String label = "provider=\"" + escapeLabel(provider) + "\"";
+                line(out, "mesh_tokens_total", label + ",direction=\"input\"", in.sum());
+                line(out, "mesh_tokens_total", label + ",direction=\"output\"",
+                        outputTokens.getOrDefault(provider, new LongAdder()).sum());
+            });
+            out.append("# HELP mesh_cost_usd_total Estimated spend in US dollars, from the configured token prices.\n");
+            out.append("# TYPE mesh_cost_usd_total counter\n");
+            new TreeMap<>(costMicroUsd).forEach((provider, micros) ->
+                    line(out, "mesh_cost_usd_total", "provider=\"" + escapeLabel(provider) + "\"", micros.sum() / 1_000_000.0));
+        }
 
         out.append("# HELP mesh_request_duration_seconds End-to-end latency of successful requests.\n");
         out.append("# TYPE mesh_request_duration_seconds histogram\n");

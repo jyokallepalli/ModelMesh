@@ -87,6 +87,11 @@ public class MetricsController {
         out.put("cacheHitRate", successes == 0 ? 0.0 : Math.round(fromCache * 1000.0 / successes) / 1000.0);
         out.put("failovers", metrics.failovers());
         out.put("retries", metrics.retries());
+        Map<String, Object> hedges = new LinkedHashMap<>();
+        hedges.put("fired", metrics.hedgesFired());
+        hedges.put("won", metrics.hedgesWon());
+        out.put("hedges", hedges);
+        out.put("usage", metrics.usage());
         out.put("latencyMs", metrics.requestLatency());
         out.put("providers", providers);
         out.put("cacheEntries", cache.size());
