@@ -13,8 +13,8 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 
 /**
- * Demo and test controls for tail latency and hedging. NOT authenticated:
- * local demos and load tests only.
+ * Demo and test controls for tail latency and hedging. Needs an admin API key when
+ * authentication is on (mesh.auth.enabled=true); open when it is off, so local use only.
  */
 @RestController
 @RequestMapping("/admin")

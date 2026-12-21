@@ -60,9 +60,27 @@ public class ResponseCache {
     }
 
     public static String keyFor(String prompt) {
+        return sha256Hex(prompt.strip());
+    }
+
+    /**
+     * The key for a prompt asked by a tenant: the hash of the tenant, a dot, then the hash
+     * of the prompt. Two tenants never share an entry, so one tenant can never be served
+     * another tenant's answer. With no tenant (authentication off) it is the plain prompt key.
+     * The two parts are hashed separately, so no tenant and prompt can be chosen to build the
+     * same key as a different pair, and a tenant key can never equal a plain prompt key.
+     */
+    public static String keyFor(String tenant, String prompt) {
+        if (tenant == null) {
+            return keyFor(prompt);
+        }
+        return sha256Hex(tenant) + "." + sha256Hex(prompt.strip());
+    }
+
+    private static String sha256Hex(String text) {
         try {
             MessageDigest sha = MessageDigest.getInstance("SHA-256");
-            return HexFormat.of().formatHex(sha.digest(prompt.strip().getBytes(StandardCharsets.UTF_8)));
+            return HexFormat.of().formatHex(sha.digest(text.getBytes(StandardCharsets.UTF_8)));
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException(e);
         }

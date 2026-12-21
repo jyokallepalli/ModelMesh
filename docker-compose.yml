@@ -2,6 +2,7 @@
 #   gateway1 http://localhost:8081   gateway2 http://localhost:8082
 #   Prometheus http://localhost:9090   Grafana http://localhost:3000 (no login, local use only)
 # Rate limit per client: RATE_CAPACITY burst and RATE_REFILL tokens per second (defaults 10 and 5).
+# API keys: AUTH_ENABLED=true and AUTH_KEYS=tenant:role:sha256hex,... (off by default; see README, Security).
 services:
   redis:
     image: redis:7-alpine
@@ -16,6 +17,8 @@ services:
       - "--mesh.redis.host=redis"
       - "--mesh.ratelimit.capacity=${RATE_CAPACITY:-10}"
       - "--mesh.ratelimit.refill-per-second=${RATE_REFILL:-5}"
+      - "--mesh.auth.enabled=${AUTH_ENABLED:-false}"
+      - "--mesh.auth.keys=${AUTH_KEYS:-}"
 
   gateway2:
     build: .
@@ -26,6 +29,8 @@ services:
       - "--mesh.redis.host=redis"
       - "--mesh.ratelimit.capacity=${RATE_CAPACITY:-10}"
       - "--mesh.ratelimit.refill-per-second=${RATE_REFILL:-5}"
+      - "--mesh.auth.enabled=${AUTH_ENABLED:-false}"
+      - "--mesh.auth.keys=${AUTH_KEYS:-}"
 
   prometheus:
     image: prom/prometheus:v2.54.1

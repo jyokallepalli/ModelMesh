@@ -42,6 +42,8 @@ public class Metrics {
     private final ConcurrentHashMap<String, LongAdder> costMicroUsd = new ConcurrentHashMap<>();
     private final LongAdder hedgesFired = new LongAdder();
     private final LongAdder hedgesWon = new LongAdder();
+    private final ConcurrentHashMap<String, LongAdder> authRejections = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, LongAdder> tenantRequests = new ConcurrentHashMap<>();
 
     // ---- recording ----
 
@@ -66,7 +68,31 @@ public class Metrics {
         }
     }
 
+    /** A request was turned away by authentication. reason: missing_key, invalid_key, forbidden, bad_path. */
+    public void authRejected(String reason) {
+        authRejections.computeIfAbsent(reason, k -> new LongAdder()).increment();
+    }
+
+    /** A request from an authenticated tenant reached the pipeline (whatever its outcome). */
+    public void tenantRequest(String tenant) {
+        tenantRequests.computeIfAbsent(tenant, k -> new LongAdder()).increment();
+    }
+
+    public Map<String, Long> authRejections() {
+        Map<String, Long> out = new TreeMap<>();
+        authRejections.forEach((reason, count) -> out.put(reason, count.sum()));
+        return out;
+    }
+
+    public Map<String, Long> requestsByTenant() {
+        Map<String, Long> out = new TreeMap<>();
+        tenantRequests.forEach((tenant, count) -> out.put(tenant, count.sum()));
+        return out;
+    }
+
     public void reset() {
+        authRejections.clear();
+        tenantRequests.clear();
         requests.clear();
         providerCalls.clear();
         providerLatency.clear();
@@ -207,6 +233,19 @@ public class Metrics {
         out.append("# HELP mesh_hedges_won_total Hedged requests where the second provider answered first.\n");
         out.append("# TYPE mesh_hedges_won_total counter\n");
         line(out, "mesh_hedges_won_total", "", hedgesWon.sum());
+
+        if (!authRejections.isEmpty()) {
+            out.append("# HELP mesh_auth_rejected_total Requests turned away by authentication, by reason.\n");
+            out.append("# TYPE mesh_auth_rejected_total counter\n");
+            new TreeMap<>(authRejections).forEach((reason, count) ->
+                    line(out, "mesh_auth_rejected_total", labels("reason", reason), count.sum()));
+        }
+        if (!tenantRequests.isEmpty()) {
+            out.append("# HELP mesh_tenant_requests_total Requests per authenticated tenant.\n");
+            out.append("# TYPE mesh_tenant_requests_total counter\n");
+            new TreeMap<>(tenantRequests).forEach((tenant, count) ->
+                    line(out, "mesh_tenant_requests_total", labels("tenant", tenant), count.sum()));
+        }
 
         if (!inputTokens.isEmpty()) {
             out.append("# HELP mesh_tokens_total Tokens used, as reported by the provider.\n");

@@ -18,6 +18,7 @@ key is needed.
 - [x] Stage 9: Redis-backed rate limit and cache shared by several instances
 - [x] Stage 10: Docker Compose with Prometheus and a Grafana dashboard
 - [x] Stage 11: optional real Claude provider with token and cost tracking
+- [x] Phase 1: API-key authentication, admin roles, per-tenant cache and rate limit
 
 ## Run
 
@@ -53,8 +54,10 @@ Errors are JSON with an `error` code and a `message`:
 
 ## How a request flows
 
-1. **Rate limit.** A token bucket per `clientId` (requests without one share `anonymous`).
-2. **Cache.** An identical prompt seen recently is answered from memory, with no provider call.
+0. **Authentication** (when enabled). The API key decides who is calling and with which role.
+1. **Rate limit.** A token bucket per tenant when authentication is on, otherwise per `clientId`
+   (requests without one share `anonymous`).
+2. **Cache.** An identical prompt seen recently by the same tenant is answered from memory, with no provider call.
 3. **Coalescing.** If an identical prompt is already being answered, the request waits for that
    answer instead of calling a provider again.
 4. **Routing.** The router orders the providers: the preferred one first (by strategy), then the
@@ -313,9 +316,76 @@ It reports token usage, and cost if you set prices (from Anthropic's pricing pag
 `mesh_cost_usd_total` in `/metrics`, and `usage` in `/admin/metrics`. The key is only sent in the request header
 and never logged or included in error messages. The mock-based tests never call the real API.
 
+## Security (API keys and roles)
+
+Authentication is **off by default**, so the demos and the load test work with no keys. Turn it on with
+`mesh.auth.enabled=true` and the gateway then refuses any request without a valid key.
+
+| Endpoint | Needs |
+|---|---|
+| `POST /v1/chat` | any valid key (`user` or `admin`) |
+| `/admin/**` (failure injection, metrics JSON, reset, hedge toggle) | an `admin` key |
+| `GET /metrics` | nothing (public so Prometheus can scrape it; change with `mesh.auth.public-paths`) |
+| any other path | any valid key (default deny, so a new endpoint is protected from day one) |
+
+Send the key as `Authorization: Bearer KEY` or `X-API-Key: KEY`. A missing or wrong key gets `401`
+(with `WWW-Authenticate: Bearer`), a `user` key on an admin path gets `403`.
+
+**Make keys** (the key is shown once; only its SHA-256 hash goes in the config):
+
+```
+java tools\NewKey.java acme user
+```
+
+It prints the key to give to the client and a config entry like `acme:user:<64 hex characters>`.
+Put one or more entries, separated by commas, in `mesh.auth.keys` (or the `MESH_AUTH_KEYS`
+environment variable). A tenant can have several keys, which makes rotation easy: add the new
+key, move the client over, remove the old one, restart.
+
+**What a tenant is.** Every key belongs to a tenant, and with authentication on:
+
+- the **rate limit is per tenant**. The `clientId` in the request body is ignored, so a caller cannot
+  get a fresh bucket by changing it;
+- the **cache is per tenant**. The cache key includes the tenant, so one tenant is never served
+  another tenant's answer, and identical prompts from two tenants are not coalesced into one call;
+- `/metrics` and `/admin/metrics` count requests per tenant (`mesh_tenant_requests_total`) and
+  rejected requests by reason (`mesh_auth_rejected_total`: `missing_key`, `invalid_key`, `forbidden`, `bad_path`).
+
+**Try it with demo keys** (these two are public, never use them anywhere real):
+
+```
+set MESH_AUTH_ENABLED=true
+set MESH_AUTH_KEYS=acme:user:c508c5bec6c75b75d0e4cce778a48f4bb251ced08f574dffc380f976311f21eb,ops:admin:ac5bb3526d3be432ba19fb1fc0712d350c160bd2169cd24401c9fcaeaac2d860
+mvnw.cmd spring-boot:run
+```
+
+Then, in a second window:
+
+```
+curl -i -X POST http://localhost:8080/v1/chat -H "Content-Type: application/json" -d "{\"prompt\":\"hello\"}"
+curl -X POST http://localhost:8080/v1/chat -H "Authorization: Bearer demo-user-key" -H "Content-Type: application/json" -d "{\"prompt\":\"hello\"}"
+curl -i http://localhost:8080/admin/metrics -H "Authorization: Bearer demo-user-key"
+curl http://localhost:8080/admin/metrics -H "Authorization: Bearer demo-admin-key"
+```
+
+The first is `401`, the second is answered, the third is `403`, the fourth shows the metrics.
+Load tests need an admin key: `java loadtest/LoadTest.java load --api-key=demo-admin-key`.
+
+**Design notes.**
+The check is a servlet filter that runs before any controller, written by hand (no Spring Security).
+The decision logic (`AuthPolicy`) works on plain strings, so it is tested without a web server.
+Keys are compared by hash in constant time. Paths containing `;`, `%`, `\`, `//`, or a `.` or `..` segment, are
+refused outright with `400`, because Spring can route `/admin;x/...` to the admin controller and a check
+that only looks at the raw text could be walked around. Enabled with no keys, or a malformed key entry,
+stops the gateway at startup. Error messages never echo the key or the path.
+
+**Limits.** There is no TLS here (put the gateway behind one), keys cannot be revoked without a
+restart, there are no per-tenant limits yet (every tenant gets the same bucket size), and `/metrics`
+is open unless you restrict it at the network level.
+
 ## Try it
 
-Cache and rate limit:
+Cache and rate limit (with authentication off, the default):
 
 ```
 curl -X POST http://localhost:8080/v1/chat -H "Content-Type: application/json" -d "{\"prompt\":\"hello\",\"clientId\":\"alice\"}"
@@ -351,7 +421,7 @@ circuit state, so you can see the outage and the recovery in numbers.
 curl -X POST "http://localhost:8080/admin/providers/mock-a/failure-rate?value=0.0"
 ```
 
-The admin endpoints are for demos and load tests only. They are not authenticated.
+With authentication off, the admin endpoints are open: demos and load tests only. Turn authentication on (see Security) for anything else.
 
 ## Settings (`application.properties`)
 
@@ -373,6 +443,9 @@ The admin endpoints are for demos and load tests only. They are not authenticate
 | `mesh.breaker.failure-threshold` | `5` | consecutive failed attempts that open a circuit |
 | `mesh.breaker.open-ms` | `5000` | how long a circuit stays open before a trial call |
 | `mesh.hedge.delay-ms` | `0` | send the request to the second provider too after this many ms (0 = off) |
+| `mesh.auth.enabled` | `false` | require an API key (see Security) |
+| `mesh.auth.keys` | empty | `tenant:role:sha256hex` entries, comma separated; required when auth is on |
+| `mesh.auth.public-paths` | `/metrics` | paths that need no key, comma separated |
 | `mesh.redis.enabled` | `false` | keep the rate limit and cache in Redis (shared by instances) |
 | `mesh.redis.host` / `.port` | `localhost` / `6379` | where Redis is |
 | `mesh.providers.claude.enabled` | `false` | add the real Claude provider (needs `ANTHROPIC_API_KEY`) |

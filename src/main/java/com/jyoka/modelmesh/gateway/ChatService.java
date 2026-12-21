@@ -18,8 +18,8 @@ import org.springframework.stereotype.Component;
 /**
  * The full request pipeline:
  *
- *   1. rate limit the client (token bucket)
- *   2. look in the response cache
+ *   1. rate limit the client (token bucket; per tenant when authentication is on)
+ *   2. look in the response cache (per tenant when authentication is on)
  *   3. if the same prompt is already being answered, wait for that answer
  *      instead of calling a provider again (request coalescing)
  *   4. otherwise call the gateway (routing, retries, failover), cache the answer
@@ -53,10 +53,23 @@ public class ChatService {
         this.metrics = metrics;
     }
 
+    /** Same as the four-argument form with no tenant (authentication off). */
     public ChatResult handle(ChatRequest request, String routeBy, boolean bypassCache) {
+        return handle(request, routeBy, bypassCache, null);
+    }
+
+    /**
+     * tenant is the authenticated tenant, or null when authentication is off. With a tenant,
+     * the rate limit and the cache are both per tenant, and the clientId in the request body
+     * is ignored (it is chosen by the caller, so it cannot be trusted to name a limit).
+     */
+    public ChatResult handle(ChatRequest request, String routeBy, boolean bypassCache, String tenant) {
         long start = System.nanoTime();
+        if (tenant != null) {
+            metrics.tenantRequest(tenant);
+        }
         try {
-            ChatResult result = process(request, routeBy, bypassCache);
+            ChatResult result = process(request, routeBy, bypassCache, tenant);
             metrics.requestSucceeded(result.cache(), result.provider(), result.attempts(),
                     result.failovers(), (System.nanoTime() - start) / 1_000_000);
             return result;
@@ -66,9 +79,9 @@ public class ChatService {
         }
     }
 
-    private ChatResult process(ChatRequest request, String routeBy, boolean bypassCache) {
-        rateLimiter.check(request.clientId());
-        String key = ResponseCache.keyFor(request.prompt());
+    private ChatResult process(ChatRequest request, String routeBy, boolean bypassCache, String tenant) {
+        rateLimiter.check(tenant != null ? "tenant:" + tenant : request.clientId());
+        String key = ResponseCache.keyFor(tenant, request.prompt());
 
         if (bypassCache) {
             GatewayResult fresh = gateway.handle(request, routeBy);

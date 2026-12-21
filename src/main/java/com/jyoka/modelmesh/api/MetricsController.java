@@ -17,7 +17,8 @@ import org.springframework.web.bind.annotation.RestController;
  * GET  /admin/metrics        the same numbers as JSON, with percentiles worked out
  * POST /admin/metrics/reset  zero the counters (use between load-test runs)
  *
- * Not authenticated: for local demos and load tests.
+ * /metrics is public by default (so Prometheus can scrape it); /admin/** needs an admin key
+ * when authentication is on (mesh.auth.enabled=true).
  */
 @RestController
 public class MetricsController {
@@ -92,6 +93,8 @@ public class MetricsController {
         hedges.put("won", metrics.hedgesWon());
         out.put("hedges", hedges);
         out.put("usage", metrics.usage());
+        out.put("tenants", metrics.requestsByTenant());
+        out.put("authRejected", metrics.authRejections());
         out.put("latencyMs", metrics.requestLatency());
         out.put("providers", providers);
         out.put("cacheEntries", cache.size());

@@ -15,8 +15,8 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 
 /**
- * Demo and test controls. NOT authenticated: use it for local demos and load
- * tests only, never expose it publicly.
+ * Demo and test controls. Needs an admin API key when authentication is on
+ * (mesh.auth.enabled=true). With authentication off it is open: local use only.
  */
 @RestController
 @RequestMapping("/admin")

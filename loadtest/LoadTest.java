@@ -26,6 +26,7 @@ import java.util.regex.Pattern;
  *   failure  same traffic, but mock-a is taken down for the middle third of the run
  *
  * Options: --url=http://localhost:8080 --workers=32 --seconds=30 --warmup=3 --victim=mock-a --out=file.md
+ *          --api-key=KEY (an admin key, when the gateway runs with authentication on)
  *   --slow=mock-a:0.05:800   give mock-a a slow tail: 5% of its calls take 800 ms
  *   --hedge-ms=150           turn hedging on with a 150 ms delay (0 = off)
  */
@@ -36,7 +37,7 @@ public class LoadTest {
 
     public static void main(String[] args) throws Exception {
         if (args.length == 0 || !(args[0].equals("load") || args[0].equals("failure"))) {
-            System.out.println("usage: java loadtest/LoadTest.java load|failure [--url= --workers= --seconds= --warmup= --victim= --out=]");
+            System.out.println("usage: java loadtest/LoadTest.java load|failure [--url= --workers= --seconds= --warmup= --victim= --out= --api-key=]");
             return;
         }
         String mode = args[0];
@@ -53,6 +54,7 @@ public class LoadTest {
         String out = opt.get("out");
         String slow = opt.get("slow");
         String hedgeMs = opt.getOrDefault("hedge-ms", "0");
+        apiKey = opt.get("api-key"); // needed when the gateway runs with mesh.auth.enabled=true (use an admin key)
 
         HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5))
                 .executor(Executors.newVirtualThreadPerTaskExecutor()).build();
@@ -92,7 +94,7 @@ public class LoadTest {
                 String client = "load-" + id;
                 while (!stop.get()) {
                     String body = "{\"prompt\":\"load " + id + "-" + (seq++) + "\",\"clientId\":\"" + client + "\"}";
-                    HttpRequest req = HttpRequest.newBuilder(URI.create(url + "/v1/chat"))
+                    HttpRequest req = request(url + "/v1/chat")
                             .timeout(Duration.ofSeconds(10)).header("Content-Type", "application/json")
                             .POST(HttpRequest.BodyPublishers.ofString(body)).build();
                     long t0 = System.nanoTime();
@@ -211,8 +213,19 @@ public class LoadTest {
         return sorted[idx] / 1000.0;
     }
 
+    /** Set by --api-key=KEY: sent as a Bearer token on every request. */
+    static volatile String apiKey;
+
+    static HttpRequest.Builder request(String uri) {
+        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(uri));
+        if (apiKey != null && !apiKey.isBlank()) {
+            b.header("Authorization", "Bearer " + apiKey);
+        }
+        return b;
+    }
+
     static void postAdmin(HttpClient http, String url, String path) throws Exception {
-        HttpRequest r = HttpRequest.newBuilder(URI.create(url + path))
+        HttpRequest r = request(url + path)
                 .timeout(Duration.ofSeconds(5)).POST(HttpRequest.BodyPublishers.noBody()).build();
         HttpResponse<String> resp = http.send(r, HttpResponse.BodyHandlers.ofString());
         if (resp.statusCode() != 200) {
@@ -222,12 +235,12 @@ public class LoadTest {
     }
 
     static String get(HttpClient http, String url, String path) throws Exception {
-        HttpRequest r = HttpRequest.newBuilder(URI.create(url + path)).timeout(Duration.ofSeconds(5)).GET().build();
+        HttpRequest r = request(url + path).timeout(Duration.ofSeconds(5)).GET().build();
         return http.send(r, HttpResponse.BodyHandlers.ofString()).body();
     }
 
     static void setFailureRate(HttpClient http, String url, String name, double value) throws Exception {
-        HttpRequest r = HttpRequest.newBuilder(URI.create(url + "/admin/providers/" + name + "/failure-rate?value=" + value))
+        HttpRequest r = request(url + "/admin/providers/" + name + "/failure-rate?value=" + value)
                 .timeout(Duration.ofSeconds(5)).POST(HttpRequest.BodyPublishers.noBody()).build();
         HttpResponse<String> resp;
         try {
