@@ -24,6 +24,7 @@ key is needed.
 - [x] Phase 4: MCP server (`POST /mcp`) exposing the gateway as tools, plus a small MCP client
 - [x] Phase 5: multi-instance cluster (Compose + nginx), Kubernetes manifests, open-loop load generator, failure scenarios
 - [x] Phase 6, step 1: adaptive concurrency limits and load shedding
+- [x] Phase 6, step 2: request ids and distributed tracing (OTLP to Jaeger)
 
 ## Run
 
@@ -688,6 +689,11 @@ below the provider's real capacity. With the limit the gateway settles at about 
 second out of 200), answers those quickly and refuses the rest immediately. The first two seconds are the learning
 period: the limit starts at 20 and has to come down to about 8.
 
+Run again on a Windows 11 machine with the two default mock providers and capacities of 3 and 5, same load: the limits
+came down from 20 to 4.7 and 7.4 (shed 3,605 and 3,655 calls), and from the third second on the gateway answered about
+89 requests per second with a p99 of about 220 ms while refusing the rest at once. The limits settle at about 1.5 times the
+real capacity, which is the `tolerance` setting.
+
 This was run on one machine against the mock provider, with the capacity model above. It shows the control loop works; it
 does not show how a real model API behaves. See the limits below.
 
@@ -711,6 +717,67 @@ has `mesh_provider_inflight{provider}` always and `mesh_provider_concurrency_lim
 - Cold start: a provider that is already overloaded when the gateway starts has an inflated baseline and looks normal.
 - Streams hold a slot but do not feed the latency estimate.
 - The limit is per instance. With several instances each learns its own, so the provider sees the sum.
+
+## Request ids and distributed tracing (Phase 6)
+
+**Request ids are always on.** Every response carries `X-Request-Id`. If the caller sent a sensible `X-Request-Id`
+(1 to 64 characters of letters, digits and `. _ - :`) it is kept; otherwise the id is the trace id (32 hex characters).
+The id is in the log lines of the request, so one id finds a request in the client, the load balancer, the logs and the trace.
+Health probes and `/metrics` are left out.
+
+**Tracing is off by default.** With `mesh.tracing.enabled=true` the gateway records spans and sends them to an
+OpenTelemetry collector (Jaeger, the OpenTelemetry Collector, Tempo) as OTLP over HTTP with a JSON body. No
+OpenTelemetry library is used: the exporter is about 150 lines (`tracing/OtlpHttpExporter.java`).
+
+What one request looks like in Jaeger:
+
+```
+POST /v1/chat                      (server span: status, tenant, cache result, provider)
+  gateway.route                    (candidates, failovers, hedged)
+    provider.call mock-a           (outcome, attempts, tokens)   <- failed, marked error
+    provider.call mock-b           (outcome, attempts, tokens)   <- answered
+```
+
+Streams have `gateway.route_stream` and `provider.stream`. A provider call that is refused because the provider is full
+or shedding load has `mesh.outcome` = `busy` or `shed` and is not an error (another provider is tried). Hedged calls run on
+other threads and still appear under the same route span.
+
+The gateway joins a trace if the caller sends a valid W3C `traceparent` header, and follows the caller's sampling flag.
+A broken `traceparent` is ignored. Tracing never slows or breaks a request: spans go into a bounded queue (2,048) and a
+background thread sends them in batches; when the queue is full or the collector is down, spans are dropped, counted, and
+one warning is logged every 30 seconds.
+
+### Try it with Docker Compose
+
+The cluster file starts Jaeger next to the three gateways and turns tracing on (`TRACING=false` turns it off).
+
+```
+docker compose -f deploy/compose/docker-compose.cluster.yml up --build -d
+curl -i -X POST http://localhost:8080/v1/chat -H "Content-Type: application/json" -d "{\"prompt\":\"hello\",\"clientId\":\"c1\"}"
+```
+
+Copy the `X-Request-Id` from the response, then open http://localhost:16686, choose the service `modelmesh`, and find the trace
+(its id is the request id when you did not send your own). To follow one request through your own id, send `traceparent`:
+`-H "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"` and search Jaeger for that trace id.
+
+To put the request id in the logs of a gateway started with Maven, add `--logging.pattern.level="%5p [%X{requestId:-}]"`.
+The `cluster` profile (compose, Kubernetes) already does.
+
+### Settings
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `mesh.tracing.enabled` | `false` | record and export spans |
+| `mesh.tracing.otlp-endpoint` | `http://localhost:4318` | collector (OTLP over HTTP); `/v1/traces` is added |
+| `mesh.tracing.service-name` | `modelmesh` | service name shown in Jaeger |
+| `mesh.tracing.sample-rate` | `1.0` | share of new traces recorded (a caller's `traceparent` sampling flag wins) |
+
+### What has been checked, and what has not
+
+- **Run (automated):** trace context parsing, span parent links across the gateway including hedged calls on other threads, the request id rules, the exporter against a real HTTP server (the body is parsed back and its ids, kinds, attributes, status and 64-bit numbers checked), a collector that is down or answers 500, a full queue, and the request spans for success, failover, shedding, streaming and cache hits.
+- **Not run:** a real Jaeger. The body follows the OTLP/JSON format and Jaeger accepts OTLP over HTTP, but the first time it meets this exporter is your first run of the steps above. The compose file has only been parsed.
+- Spans carry the tenant name (not the API key) and the provider and model names. Prompts and answers are never recorded.
+- Not done: trace context towards the real model providers, metrics for the exporter's dropped spans (they are in the log warning), the Kubernetes manifests (they do not start a collector).
 
 ## Try it
 
@@ -784,6 +851,7 @@ With authentication off, the admin endpoints are open: demos and load tests only
 | `mesh.redis.enabled` | `false` | keep the rate limit and cache in Redis (shared by instances) |
 | `mesh.redis.host` / `.port` | `localhost` / `6379` | where Redis is |
 | `mesh.adaptive.*` | off | adaptive concurrency limits, see the Phase 6 section |
+| `mesh.tracing.*` | off | request spans sent to an OTLP collector, see the tracing section |
 | `mesh.providers.claude.enabled` | `false` | add the real Claude provider (needs `ANTHROPIC_API_KEY`) |
 | `mesh.providers.claude.model` | `claude-haiku-5-5` | model to call |
 | `mesh.providers.claude.max-tokens` | `512` | longest reply |

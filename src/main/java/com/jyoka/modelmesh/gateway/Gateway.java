@@ -8,6 +8,8 @@ import com.jyoka.modelmesh.provider.Completion;
 import com.jyoka.modelmesh.provider.Provider;
 import com.jyoka.modelmesh.provider.ProviderBusyException;
 import com.jyoka.modelmesh.resilience.AdaptiveLimiter;
+import com.jyoka.modelmesh.tracing.Span;
+import com.jyoka.modelmesh.tracing.Tracer;
 import com.jyoka.modelmesh.resilience.AdaptiveLimits;
 import com.jyoka.modelmesh.provider.ProviderException;
 import com.jyoka.modelmesh.provider.ProviderTimeoutException;
@@ -71,6 +73,7 @@ public class Gateway implements AutoCloseable {
     private final CircuitBreakers breakers;
     private final Metrics metrics;
     private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+    private final Tracer tracer;
     private final ConcurrentHashMap<String, AtomicInteger> inFlight = new ConcurrentHashMap<>();
     private volatile long hedgeDelayMs;
     private final long defaultDeadlineMs;
@@ -100,13 +103,23 @@ public class Gateway implements AutoCloseable {
                 AdaptiveLimits.disabled());
     }
 
-    /** adaptive: per-provider limits that learn from latency (see {@link AdaptiveLimiter}); may be disabled. */
+    public Gateway(Router router, ResilientCaller caller, CircuitBreakers breakers, Metrics metrics,
+                   long hedgeDelayMs, long defaultDeadlineMs, long maxDeadlineMs, AdaptiveLimits adaptive) {
+        this(router, caller, breakers, metrics, hedgeDelayMs, defaultDeadlineMs, maxDeadlineMs, adaptive,
+                Tracer.noop());
+    }
+
+    /**
+     * adaptive: per-provider limits that learn from latency (see {@link AdaptiveLimiter}); may be disabled.
+     * tracer: records a span for the routing decision and for every provider call (see the tracing package).
+     */
     @Autowired
     public Gateway(Router router, ResilientCaller caller, CircuitBreakers breakers, Metrics metrics,
                    @Value("${mesh.hedge.delay-ms:0}") long hedgeDelayMs,
                    @Value("${mesh.deadline.default-ms:0}") long defaultDeadlineMs,
                    @Value("${mesh.deadline.max-ms:0}") long maxDeadlineMs,
-                   AdaptiveLimits adaptive) {
+                   AdaptiveLimits adaptive, Tracer tracer) {
+        this.tracer = tracer;
         this.adaptive = adaptive;
         this.router = router;
         this.caller = caller;
@@ -216,8 +229,24 @@ public class Gateway implements AutoCloseable {
      * within the request's deadline.
      */
     public GatewayResult route(ChatRequest request, RouteOptions options) {
+        Span span = tracer.startChild("gateway.route", Span.Kind.INTERNAL);
+        try (Tracer.Scope ignored = tracer.open(span)) {
+            GatewayResult result = routeTraced(request, options);
+            span.attr("mesh.provider", result.provider()).attr("mesh.failovers", result.failovers());
+            return result;
+        } catch (RuntimeException e) {
+            span.error(e.getMessage());
+            throw e;
+        } finally {
+            span.end();
+        }
+    }
+
+    private GatewayResult routeTraced(ChatRequest request, RouteOptions options) {
         Deadline deadline = deadlineFor(options);
         List<Provider> candidates = router.candidates(options, Usage.estimateTokens(request.prompt()));
+        Tracer.current().attr("mesh.candidates", candidates.stream().map(Provider::name)
+                .collect(java.util.stream.Collectors.joining(",")));
         Failures failures = new Failures();
         int next = 0;
 
@@ -251,7 +280,7 @@ public class Gateway implements AutoCloseable {
     private GatewayResult hedgedPair(Provider first, Provider second, ChatRequest request,
                                      long hedgeMs, Failures failures, Deadline deadline) {
         CompletableFuture<GatewayResult> primary =
-                CompletableFuture.supplyAsync(() -> callProvider(first, request, 0, deadline), executor);
+                CompletableFuture.supplyAsync(tracer.propagate(() -> callProvider(first, request, 0, deadline)), executor);
         try {
             return primary.get(hedgeMs, TimeUnit.MILLISECONDS);
         } catch (TimeoutException slow) {
@@ -277,8 +306,9 @@ public class Gateway implements AutoCloseable {
         }
 
         metrics.hedgeFired();
-        CompletableFuture<GatewayResult> hedge =
-                CompletableFuture.supplyAsync(() -> callProvider(second, request, 0, deadline), executor);
+        Tracer.current().attr("mesh.hedged", true);
+        CompletableFuture<GatewayResult> hedge = CompletableFuture.supplyAsync(
+                tracer.propagate(() -> callProvider(second, request, 0, deadline)), executor);
 
         CompletableFuture<GatewayResult> winner = new CompletableFuture<>();
         AtomicInteger failed = new AtomicInteger();
@@ -311,6 +341,41 @@ public class Gateway implements AutoCloseable {
 
     private GatewayResult callProvider(Provider provider, ChatRequest request, int failoversSoFar,
                                        Deadline deadline) {
+        Span span = tracer.startChild("provider.call " + provider.name(), Span.Kind.CLIENT)
+                .attr("mesh.provider", provider.name()).attr("mesh.model", provider.model());
+        try (Tracer.Scope ignored = tracer.open(span)) {
+            GatewayResult result = callProviderUntraced(provider, request, failoversSoFar, deadline);
+            span.attr("mesh.outcome", "success").attr("mesh.attempts", result.attempts());
+            if (result.completion() != null && result.completion().usage() != null) {
+                span.attr("mesh.tokens.input", result.completion().usage().inputTokens())
+                        .attr("mesh.tokens.output", result.completion().usage().outputTokens());
+            }
+            return result;
+        } catch (RuntimeException e) {
+            traceFailure(span, e);
+            throw e;
+        } finally {
+            span.end();
+        }
+    }
+
+    /** What happened to a provider call, in one word, on its span. Refusals are not errors: another provider is tried. */
+    private static void traceFailure(Span span, RuntimeException e) {
+        if (e instanceof ProviderBusyException) {
+            span.attr("mesh.outcome", e.getMessage() != null && e.getMessage().contains("shedding") ? "shed" : "busy");
+        } else if (e instanceof CircuitOpenException) {
+            span.attr("mesh.outcome", "circuit_open");
+        } else if (e instanceof DeadlineExceededException) {
+            span.attr("mesh.outcome", "deadline").error(e.getMessage());
+        } else if (e instanceof ProviderTimeoutException) {
+            span.attr("mesh.outcome", "timeout").error(e.getMessage());
+        } else {
+            span.attr("mesh.outcome", "failure").error(e.getMessage());
+        }
+    }
+
+    private GatewayResult callProviderUntraced(Provider provider, ChatRequest request, int failoversSoFar,
+                                               Deadline deadline) {
         Refusal refusal = acquire(provider);
         if (refusal != Refusal.NONE) {
             throw refused(provider, refusal);
@@ -378,6 +443,20 @@ public class Gateway implements AutoCloseable {
      * runs out mid-stream the stream is interrupted.
      */
     public GatewayResult routeStream(ChatRequest request, RouteOptions options, StreamSink sink) {
+        Span span = tracer.startChild("gateway.route_stream", Span.Kind.INTERNAL);
+        try (Tracer.Scope ignored = tracer.open(span)) {
+            GatewayResult result = routeStreamTraced(request, options, sink);
+            span.attr("mesh.provider", result.provider()).attr("mesh.failovers", result.failovers());
+            return result;
+        } catch (RuntimeException e) {
+            span.error(e.getMessage());
+            throw e;
+        } finally {
+            span.end();
+        }
+    }
+
+    private GatewayResult routeStreamTraced(ChatRequest request, RouteOptions options, StreamSink sink) {
         Deadline deadline = deadlineFor(options);
         List<Provider> candidates = router.candidates(options, Usage.estimateTokens(request.prompt()));
         Failures failures = new Failures();
@@ -398,6 +477,29 @@ public class Gateway implements AutoCloseable {
 
     private GatewayResult streamFrom(Provider provider, ChatRequest request, int failoversSoFar, StreamSink sink,
                                      Deadline deadline) {
+        Span span = tracer.startChild("provider.stream " + provider.name(), Span.Kind.CLIENT)
+                .attr("mesh.provider", provider.name()).attr("mesh.model", provider.model());
+        try (Tracer.Scope ignored = tracer.open(span)) {
+            GatewayResult result = streamFromUntraced(provider, request, failoversSoFar, sink, deadline);
+            span.attr("mesh.outcome", "success");
+            if (result.completion() != null && result.completion().usage() != null) {
+                span.attr("mesh.tokens.input", result.completion().usage().inputTokens())
+                        .attr("mesh.tokens.output", result.completion().usage().outputTokens());
+            }
+            return result;
+        } catch (StreamInterruptedException e) {
+            span.attr("mesh.outcome", "interrupted").error(e.getMessage());
+            throw e;
+        } catch (RuntimeException e) {
+            traceFailure(span, e);
+            throw e;
+        } finally {
+            span.end();
+        }
+    }
+
+    private GatewayResult streamFromUntraced(Provider provider, ChatRequest request, int failoversSoFar,
+                                             StreamSink sink, Deadline deadline) {
         CircuitBreaker breaker = breakers.forProvider(provider.name());
         if (!breaker.allowRequest()) {
             metrics.providerCall(provider.name(), "circuit_open", 0);

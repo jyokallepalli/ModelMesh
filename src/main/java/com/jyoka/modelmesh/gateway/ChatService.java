@@ -2,6 +2,7 @@ package com.jyoka.modelmesh.gateway;
 
 import com.jyoka.modelmesh.api.ChatRequest;
 import com.jyoka.modelmesh.cache.ResponseCache;
+import com.jyoka.modelmesh.tracing.Tracer;
 import com.jyoka.modelmesh.metrics.Metrics;
 import com.jyoka.modelmesh.provider.CircuitOpenException;
 import com.jyoka.modelmesh.provider.Completion;
@@ -91,6 +92,23 @@ public class ChatService {
         return ask(request, RouteOptions.of(routeBy).withTenant(tenant), bypassCache);
     }
 
+    /** Puts what happened to the request on its span (the current one is the request's own server span). */
+    private static void traceOutcome(String tenant, String cache, String provider, String failure) {
+        var span = Tracer.current();
+        if (tenant != null) {
+            span.attr("mesh.tenant", tenant);
+        }
+        if (cache != null) {
+            span.attr("mesh.cache", cache);
+        }
+        if (provider != null) {
+            span.attr("mesh.provider", provider);
+        }
+        if (failure != null) {
+            span.attr("mesh.failure", failure);
+        }
+    }
+
     /**
      * The same, with everything the request asks of the router: strategy, required capabilities,
      * a cost budget, a deadline and the tenant (see {@link RouteOptions}).
@@ -106,9 +124,12 @@ public class ChatService {
             metrics.requestSucceeded(result.cache(), result.provider(), result.attempts(),
                     result.failovers(), (System.nanoTime() - start) / 1_000_000);
             recordTenantUsage(tenant, result);
+            traceOutcome(tenant, result.cache(), result.provider(), null);
             return result;
         } catch (RuntimeException e) {
-            metrics.requestFailed(outcomeOf(e));
+            String outcome = outcomeOf(e);
+            metrics.requestFailed(outcome);
+            traceOutcome(tenant, null, null, outcome);
             throw e;
         }
     }
@@ -138,9 +159,12 @@ public class ChatService {
             metrics.requestSucceeded(result.cache(), result.provider(), result.attempts(),
                     result.failovers(), (System.nanoTime() - start) / 1_000_000);
             recordTenantUsage(tenant, result);
+            traceOutcome(tenant, result.cache(), result.provider(), null);
             return result;
         } catch (RuntimeException e) {
-            metrics.requestFailed(outcomeOf(e));
+            String outcome = outcomeOf(e);
+            metrics.requestFailed(outcome);
+            traceOutcome(tenant, null, null, outcome);
             throw e;
         }
     }
