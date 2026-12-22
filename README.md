@@ -20,7 +20,7 @@ key is needed.
 - [x] Stage 11: optional real Claude provider with token and cost tracking
 - [x] Phase 1: API-key authentication, admin roles, per-tenant cache and rate limit
 - [x] Phase 2: streaming responses, normalized provider answers, token accounting per tenant
-- [x] Phase 3: capability and cost-aware routing, request deadlines, per-provider policies and concurrency caps
+- [x] Phase 4: MCP server (`POST /mcp`) exposing the gateway as tools, plus a small MCP client
 
 ## Run
 
@@ -449,43 +449,61 @@ java tools/StreamCheck.java --prompt="Explain TCP slow start in two sentences"
 It prints time to first piece, total time, number of pieces and the usage from the `done` event, and compares
 it with the same request through `/v1/chat`. Add `--api-key=demo-user-key` when authentication is on.
 
-## Routing policy, deadlines and cost
+## MCP (Model Context Protocol)
 
-Each provider has a **profile**: what it can do, how big a prompt it takes, what it costs, who may use it, and how many calls it may take at once. A request can ask for what it needs with three headers. All are optional.
+The gateway is also an MCP server, so an MCP-capable agent or app can use it as a tool instead of calling
+the REST API. The endpoint is `POST /mcp` (Streamable HTTP). It uses the same API keys as everything else,
+so every tool call runs as the key's tenant: its rate limit, its cache and its token counts.
 
-| Header | Example | Meaning |
+| Tool | Who | What it does |
 |---|---|---|
-| `X-Require` | `reasoning,long-context` | only providers with every listed capability may answer |
-| `X-Max-Cost-Usd` | `0.001` | skip providers whose estimated cost is above this |
-| `X-Timeout-Ms` | `800` | deadline for the whole request: attempts, retries and failover together |
-| `X-Route-By` | `cost` | strategy for the providers that remain (as before) |
+| `chat` | any key | send a prompt through the gateway (arguments: `prompt`, optional `route_by` = `cost` or `latency`, optional `bypass_cache`); returns the text plus provider, model, finish reason, cache status and token usage |
+| `list_providers` | any key | providers with their model, circuit breaker state and recent latency |
+| `gateway_stats` | admin keys | the numbers from `/admin/metrics` |
 
-How a provider is chosen:
+Tool failures (a blank prompt, a rate limit, every provider down) come back as results with `isError: true` and
+a message the model can act on, for example `rate_limited: ... Try again in 2 s.`. Protocol problems (unknown
+tool, bad headers) are JSON-RPC errors. An admin-only tool is hidden from `tools/list` for user keys and
+rejected as "unknown tool" if called.
 
-1. Drop providers that are switched off, closed to this tenant, missing a capability, too small for the prompt (tokens are estimated as characters / 4), or over the budget (estimate = prompt tokens plus `mesh.routing.assumed-output-tokens`, at that provider's prices).
-2. If none is left the answer is `422 no_capable_provider`, and the message says why each one was dropped. No provider is called.
-3. Only providers with the lowest `priority` number compete by strategy for first place. The rest are fallbacks, ordered by priority and then measured latency.
+**Both protocol generations.** The current revision (2026-07-28) has no `initialize` handshake and no sessions:
+every request carries its protocol version in `_meta` and mirrors it into the `MCP-Protocol-Version`,
+`Mcp-Method` and `Mcp-Name` headers, which the server checks against the body (a mismatch is a 400 with code
+`-32020`; an unknown version is a 400 with `-32022` and the list of versions it supports). Older clients
+(2025-11-25, 2025-06-18, 2025-03-26) use `initialize`. The server answers both on the same endpoint, and never
+assigns a session, so any instance behind a load balancer can serve any request. Replies are always plain JSON
+(never an SSE stream), `GET` and `DELETE` get 405, and notifications get 202.
 
-Deadlines: every attempt gets at most the time that is left, backoff is cut to fit, and there is no failover once time is up. The error is `504 deadline_exceeded`. A missed deadline is not the provider's fault, so it never counts against the circuit breaker. For a stream the deadline covers the whole stream: before the first piece it is a 504, after that the stream ends with an error event.
+**Origin check.** A request with an `Origin` header (that is, from a web page) is refused with 403 unless the
+origin is listed in `mesh.mcp.allowed-origins`. Command-line and agent clients send no Origin and are not
+affected. Set `mesh.mcp.enabled=false` to remove the endpoint.
 
-Concurrency cap: with `max-concurrent` set, a provider that is full is skipped and the next one answers (metrics outcome `busy`). If every candidate is full the answer is `503`. Being full is not a failure and does not open the circuit.
+### Try it with the client
 
-Cost: each answer carries `costUsd` (token usage times the answering provider's prices; a cache hit costs 0). Totals per tenant are in `/admin/metrics` as `tenantCostUsd` and in Prometheus as `mesh_tenant_cost_usd_total{tenant}`. The cache key includes the required capabilities, so an answer from a provider without a capability is never served to a request that requires it.
+`tools/McpClient.java` is a small client written for this project (no libraries). Start the gateway, then:
 
-Admin: `GET /admin/providers` lists every provider with its profile, circuit state, in-flight calls and on/off state. `POST /admin/providers/mock-a/enabled?value=false` switches one off at runtime (until restart).
+```
+java tools/McpClient.java demo
+```
 
-Limits: cost is an estimate from the configured prices (the mock prices are simulated). Requests that wait on another identical request in flight follow the first request's deadline. A client that disconnects does not cancel the provider call.
+It discovers the server, lists the tools, calls `list_providers` and then `chat`. Other commands:
 
-Provider settings (prefix `mesh.providers.a.`, `.b.` or `.claude.`):
+```
+java tools/McpClient.java tools
+java tools/McpClient.java call chat prompt="why is the sky blue" route_by=cost
+java tools/McpClient.java --api-key=demo-admin-key call gateway_stats
+java tools/McpClient.java --legacy discover
+```
 
-| Property | Default (mock-a / mock-b / claude) | Meaning |
-|---|---|---|
-| `capabilities` | `chat,fast,reasoning` / `chat,cheap,long-context` / `chat,reasoning,long-context` | comma separated, case insensitive |
-| `max-input-tokens` | `4000` / `0` / `200000` | 0 = no limit |
-| `input-usd-per-mtok`, `output-usd-per-mtok` | `3.0`,`15.0` / `0.5`,`2.5` / from the Claude settings | USD per million tokens |
-| `priority` | `0` | lower is tried first |
-| `tenants` | empty | comma separated; empty = every tenant |
-| `max-concurrent` | `0` | 0 = no cap |
+`--legacy` forces the older handshake; without it the client tries the current protocol first and falls back
+to `initialize` if the server does not answer in kind. Add `--url=http://host:port/mcp` for another address.
+
+With authentication on, give the client a key with `--api-key=`.
+
+**Limits.** No streaming over MCP (the `chat` tool returns the whole answer; use `/v1/chat/stream` to stream),
+no resources or prompts, no change notifications, and no OAuth: access is the gateway's API keys. MCP was
+tested against this project's own client and the rules in the specification, not against a third-party MCP
+client.
 
 ## Try it
 
@@ -540,9 +558,6 @@ With authentication off, the admin endpoints are open: demos and load tests only
 | `mesh.providers.a.latency-ms` / `.b.latency-ms` | `50` / `120` | simulated latency |
 | `mesh.providers.a.failure-rate` / `.b.failure-rate` | `0.0` | chance (0 to 1) that a call fails |
 | `mesh.providers.a.cost` / `.b.cost` | `1.0` / `0.5` | relative price per request |
-| `mesh.routing.assumed-output-tokens` | `256` | output size assumed when estimating cost before a call |
-| `mesh.deadline.default-ms` | `0` | deadline for requests that send none (0 = none) |
-| `mesh.deadline.max-ms` | `0` | ceiling on any deadline (0 = none) |
 | `mesh.resilience.timeout-ms` | `1000` | per-attempt timeout |
 | `mesh.resilience.max-attempts` | `3` | total tries per provider, including the first |
 | `mesh.resilience.initial-backoff-ms` | `100` | backoff before the first retry |
@@ -553,6 +568,8 @@ With authentication off, the admin endpoints are open: demos and load tests only
 | `mesh.auth.enabled` | `false` | require an API key (see Security) |
 | `mesh.auth.keys` | empty | `tenant:role:sha256hex` entries, comma separated; required when auth is on |
 | `mesh.auth.public-paths` | `/metrics` | paths that need no key, comma separated |
+| `mesh.mcp.enabled` | `true` | serve the MCP endpoint `/mcp` |
+| `mesh.mcp.allowed-origins` | empty | browser origins allowed to call `/mcp`, comma separated |
 | `mesh.redis.enabled` | `false` | keep the rate limit and cache in Redis (shared by instances) |
 | `mesh.redis.host` / `.port` | `localhost` / `6379` | where Redis is |
 | `mesh.providers.claude.enabled` | `false` | add the real Claude provider (needs `ANTHROPIC_API_KEY`) |

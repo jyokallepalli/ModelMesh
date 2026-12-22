@@ -29,6 +29,79 @@ public final class MiniJson {
         return value;
     }
 
+    /**
+     * Writes a value as compact JSON: Map, Iterable, array, String, Boolean, Number, enum,
+     * record (by its components) and null. Whole-number doubles print without ".0", so a JSON-RPC
+     * id that was read as a Double goes back out as the client wrote it.
+     */
+    public static String write(Object value) {
+        StringBuilder out = new StringBuilder();
+        write(value, out);
+        return out.toString();
+    }
+
+    private static void write(Object v, StringBuilder out) {
+        if (v == null) {
+            out.append("null");
+        } else if (v instanceof String str) {
+            out.append(quote(str));
+        } else if (v instanceof Boolean b) {
+            out.append(b);
+        } else if (v instanceof Double || v instanceof Float) {
+            double d = ((Number) v).doubleValue();
+            if (Double.isNaN(d) || Double.isInfinite(d)) {
+                out.append("null");
+            } else if (d == Math.rint(d) && Math.abs(d) < 1e15) {
+                out.append((long) d);
+            } else {
+                out.append(d);
+            }
+        } else if (v instanceof Number n) {
+            out.append(n);
+        } else if (v instanceof Enum<?> e) {
+            out.append(quote(e.name()));
+        } else if (v instanceof Map<?, ?> map) {
+            out.append('{');
+            boolean first = true;
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                if (!first) {
+                    out.append(',');
+                }
+                first = false;
+                out.append(quote(String.valueOf(entry.getKey()))).append(':');
+                write(entry.getValue(), out);
+            }
+            out.append('}');
+        } else if (v instanceof Iterable<?> items) {
+            out.append('[');
+            boolean first = true;
+            for (Object item : items) {
+                if (!first) {
+                    out.append(',');
+                }
+                first = false;
+                write(item, out);
+            }
+            out.append(']');
+        } else if (v instanceof Object[] array) {
+            write(java.util.Arrays.asList(array), out);
+        } else if (v.getClass().isRecord()) {
+            Map<String, Object> fields = new LinkedHashMap<>();
+            try {
+                for (java.lang.reflect.RecordComponent c : v.getClass().getRecordComponents()) {
+                    java.lang.reflect.Method accessor = c.getAccessor();
+                    accessor.setAccessible(true);
+                    fields.put(c.getName(), accessor.invoke(v));
+                }
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException("cannot write " + v.getClass().getName(), e);
+            }
+            write(fields, out);
+        } else {
+            out.append(quote(v.toString()));
+        }
+    }
+
     /** Returns the string as a JSON string literal, quotes included. */
     public static String quote(String text) {
         StringBuilder sb = new StringBuilder(text.length() + 2).append('"');

@@ -49,4 +49,42 @@ class MiniJsonTest {
         assertThat(MiniJson.parse(MiniJson.quote(text))).isEqualTo(text);
         assertThat(MiniJson.quote("a\"b")).isEqualTo("\"a\\\"b\"");
     }
+
+    @Test
+    void writesMapsListsScalarsAndEscapes() {
+        java.util.Map<String, Object> map = new java.util.LinkedHashMap<>();
+        map.put("s", "a\"b\n");
+        map.put("n", 3L);
+        map.put("d", 2.5);
+        map.put("b", true);
+        map.put("z", null);
+        map.put("l", List.of(1, "x"));
+
+        assertThat(MiniJson.write(map)).isEqualTo("{\"s\":\"a\\\"b\\n\",\"n\":3,\"d\":2.5,\"b\":true,\"z\":null,\"l\":[1,\"x\"]}");
+    }
+
+    @Test
+    void wholeNumberDoublesGoBackOutWithoutADecimalPoint() {
+        Object parsed = MiniJson.parse("{\"id\": 7}");
+
+        assertThat(MiniJson.write(parsed)).isEqualTo("{\"id\":7}");
+        assertThat(MiniJson.write(Double.NaN)).isEqualTo("null");
+    }
+
+    record Sample(String name, int count) {}
+
+    enum Color { RED }
+
+    @Test
+    void writesRecordsAndEnums() {
+        assertThat(MiniJson.write(new Sample("x", 2))).isEqualTo("{\"name\":\"x\",\"count\":2}");
+        assertThat(MiniJson.write(Color.RED)).isEqualTo("\"RED\"");
+    }
+
+    @Test
+    void whatWriteProducesParsesBackToTheSameValue() {
+        String text = "{\"a\":[1,2.5,{\"b\":\"q\\u00e9\\n\"}],\"c\":null,\"d\":false}";
+
+        assertThat(MiniJson.write(MiniJson.parse(text))).isEqualTo(MiniJson.write(MiniJson.parse(MiniJson.write(MiniJson.parse(text)))));
+    }
 }
