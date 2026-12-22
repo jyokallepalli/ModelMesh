@@ -1,5 +1,9 @@
 package com.jyoka.modelmesh.api;
 
+import com.jyoka.modelmesh.idempotency.IdempotencyInProgressException;
+import com.jyoka.modelmesh.idempotency.IdempotencyMismatchException;
+import com.jyoka.modelmesh.jobs.JobNotFoundException;
+import com.jyoka.modelmesh.jobs.JobQueueFullException;
 import com.jyoka.modelmesh.provider.CircuitOpenException;
 import com.jyoka.modelmesh.provider.DeadlineExceededException;
 import com.jyoka.modelmesh.provider.ProviderBusyException;
@@ -60,6 +64,28 @@ public class ApiExceptionHandler {
         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(error("unavailable", e.getMessage()));
     }
 
+    @ExceptionHandler(IdempotencyInProgressException.class)
+    public ResponseEntity<Map<String, Object>> idempotencyInProgress(IdempotencyInProgressException e) {
+        return ResponseEntity.status(HttpStatus.CONFLICT).header("Retry-After", "1")
+                .body(error("idempotency_in_progress", e.getMessage()));
+    }
+
+    @ExceptionHandler(IdempotencyMismatchException.class)
+    public ResponseEntity<Map<String, Object>> idempotencyMismatch(IdempotencyMismatchException e) {
+        return ResponseEntity.status(422).body(error("idempotency_key_reused", e.getMessage()));
+    }
+
+    @ExceptionHandler(JobNotFoundException.class)
+    public ResponseEntity<Map<String, Object>> jobNotFound(JobNotFoundException e) {
+        return ResponseEntity.status(HttpStatus.NOT_FOUND).body(error("not_found", e.getMessage()));
+    }
+
+    @ExceptionHandler(JobQueueFullException.class)
+    public ResponseEntity<Map<String, Object>> jobQueueFull(JobQueueFullException e) {
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).header("Retry-After", "5")
+                .body(error("queue_full", e.getMessage()));
+    }
+
     @ExceptionHandler(ProviderException.class)
     public ResponseEntity<Map<String, Object>> providerError(ProviderException e) {
         return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(error("provider_error", e.getMessage()));
@@ -98,6 +124,18 @@ public class ApiExceptionHandler {
         }
         if (e instanceof ProviderException) {
             return new Rendered(502, "provider_error", e.getMessage(), 0);
+        }
+        if (e instanceof IdempotencyInProgressException) {
+            return new Rendered(409, "idempotency_in_progress", e.getMessage(), 1);
+        }
+        if (e instanceof IdempotencyMismatchException) {
+            return new Rendered(422, "idempotency_key_reused", e.getMessage(), 0);
+        }
+        if (e instanceof JobNotFoundException) {
+            return new Rendered(404, "not_found", e.getMessage(), 0);
+        }
+        if (e instanceof JobQueueFullException) {
+            return new Rendered(503, "queue_full", e.getMessage(), 5);
         }
         return null;
     }

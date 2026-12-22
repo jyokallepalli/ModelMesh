@@ -114,13 +114,30 @@ public class ChatService {
      * a cost budget, a deadline and the tenant (see {@link RouteOptions}).
      */
     public ChatResult ask(ChatRequest request, RouteOptions options, boolean bypassCache) {
+        return ask(request, options, bypassCache, true);
+    }
+
+    /**
+     * Charges the caller's rate limit. The job API does this once when a job is accepted, so that the worker
+     * running it later does not charge it a second time ({@link #askForJob}).
+     */
+    public void checkRateLimit(String tenant, String clientId) {
+        rateLimiter.check(tenant != null ? "tenant:" + tenant : clientId);
+    }
+
+    /** The same as {@link #ask} but without the rate limit, which was charged when the job was accepted. */
+    public ChatResult askForJob(ChatRequest request, RouteOptions options, boolean bypassCache) {
+        return ask(request, options, bypassCache, false);
+    }
+
+    private ChatResult ask(ChatRequest request, RouteOptions options, boolean bypassCache, boolean chargeRateLimit) {
         long start = System.nanoTime();
         String tenant = options.tenant();
         if (tenant != null) {
             metrics.tenantRequest(tenant);
         }
         try {
-            ChatResult result = process(request, options, bypassCache);
+            ChatResult result = process(request, options, bypassCache, chargeRateLimit);
             metrics.requestSucceeded(result.cache(), result.provider(), result.attempts(),
                     result.failovers(), (System.nanoTime() - start) / 1_000_000);
             recordTenantUsage(tenant, result);
@@ -198,9 +215,12 @@ public class ChatService {
         }
     }
 
-    private ChatResult process(ChatRequest request, RouteOptions options, boolean bypassCache) {
+    private ChatResult process(ChatRequest request, RouteOptions options, boolean bypassCache,
+                               boolean chargeRateLimit) {
         String tenant = options.tenant();
-        rateLimiter.check(tenant != null ? "tenant:" + tenant : request.clientId());
+        if (chargeRateLimit) {
+            checkRateLimit(tenant, request.clientId());
+        }
         // An answer is only reused for a request that asks for the same capabilities.
         String key = ResponseCache.keyFor(tenant, request.prompt(), options.requires());
 

@@ -25,6 +25,7 @@ key is needed.
 - [x] Phase 5: multi-instance cluster (Compose + nginx), Kubernetes manifests, open-loop load generator, failure scenarios
 - [x] Phase 6, step 1: adaptive concurrency limits and load shedding
 - [x] Phase 6, step 2: request ids and distributed tracing (OTLP to Jaeger)
+- [x] Phase 6, step 3: idempotency keys and background jobs on a Redis queue
 
 ## Run
 
@@ -588,7 +589,7 @@ The first second includes JVM warm-up on both sides, so look at the later second
 docker compose -f deploy/compose/docker-compose.cluster.yml up --build -d
 ```
 
-The load balancer (nginx) is on port 8080, the instances on 8081, 8082 and 8083. Every response carries `X-Served-By: gateway1|gateway2|gateway3`.
+The load balancer (nginx) starts only after the three gateways report ready, so the first request does not get a 502. It is on port 8080, the instances on 8081, 8082 and 8083. Every response carries `X-Served-By: gateway1|gateway2|gateway3`.
 They share one Redis (rate limit and cache). The `cluster` profile turns on `/actuator/health/liveness` and `/readiness`, graceful shutdown, and
 makes only those paths and `/metrics` public when authentication is on.
 
@@ -775,9 +776,82 @@ The `cluster` profile (compose, Kubernetes) already does.
 ### What has been checked, and what has not
 
 - **Run (automated):** trace context parsing, span parent links across the gateway including hedged calls on other threads, the request id rules, the exporter against a real HTTP server (the body is parsed back and its ids, kinds, attributes, status and 64-bit numbers checked), a collector that is down or answers 500, a full queue, and the request spans for success, failover, shedding, streaming and cache hits.
-- **Not run:** a real Jaeger. The body follows the OTLP/JSON format and Jaeger accepts OTLP over HTTP, but the first time it meets this exporter is your first run of the steps above. The compose file has only been parsed.
+- **Run (by hand):** the compose cluster with a real Jaeger 1.62.0. It accepted the exporter's OTLP/JSON: one request showed up as one trace with three spans, and a request that failed over to the second provider answered with `failovers` 1.
 - Spans carry the tenant name (not the API key) and the provider and model names. Prompts and answers are never recorded.
 - Not done: trace context towards the real model providers, metrics for the exporter's dropped spans (they are in the log warning), the Kubernetes manifests (they do not start a collector).
+
+## Idempotency keys and background jobs (Phase 6)
+
+### Idempotency keys
+
+Send `Idempotency-Key: <1 to 128 characters of letters, digits and . _ - :>` on `POST /v1/chat` or `POST /v1/jobs`, and a
+retry after a timeout or a dropped connection cannot do the work twice (the same idea as Stripe's header).
+
+| You send | You get |
+|---|---|
+| a new key | the request runs; the answer is remembered for `mesh.idempotency.ttl-seconds` |
+| the same key and the same request, after it finished | the remembered answer and the header `Idempotent-Replay: true`; no provider is called |
+| the same key while the first request is still running | `409` `idempotency_in_progress` with `Retry-After: 1` |
+| the same key with a different request | `422` `idempotency_key_reused` |
+| a malformed key | `400` |
+
+Keys belong to a tenant: two tenants can use the same key. Only successes are remembered, so a failed request frees its key
+and can be retried. If the store (Redis) is down, the request runs without protection and is counted as `error` in
+`mesh_idempotent_requests_total`. `POST /v1/chat/stream` ignores the key. The key is stored in Redis when
+`mesh.redis.enabled=true` (so every instance sees it), otherwise in memory.
+
+### Background jobs: `POST /v1/jobs`
+
+For work that should not hold a connection open. The body and the headers (`X-Route-By`, `X-Require`, `X-Max-Cost-Usd`,
+`X-Timeout-Ms`, `Cache-Control`) are the same as for `/v1/chat`, plus `Idempotency-Key`.
+
+```
+curl -i -X POST http://localhost:8080/v1/jobs -H "Content-Type: application/json" -H "Idempotency-Key: demo-1" -d "{\"prompt\":\"summarize this\",\"clientId\":\"c1\"}"
+curl http://localhost:8080/v1/jobs/<id from the answer>
+```
+
+The submit answers `202` with `{"id":"job_...","status":"queued"}` and a `Location` header. `GET /v1/jobs/{id}` shows
+`status` = `queued`, `running`, `succeeded` (with `result`, the same object `/v1/chat` returns) or `failed` (with
+`error` = `code`, `message`, `status`). Another tenant's job is `404 not_found`. A full queue is `503 queue_full` with `Retry-After: 5`.
+The rate limit is charged once, when the job is accepted. Finished jobs are kept for `mesh.jobs.retention-seconds`.
+
+How it works:
+
+- The jobs are in a Redis list (`mm:jobs:queue`); every gateway instance runs `mesh.jobs.workers` worker threads that take from it.
+  Every change of state is one Lua script, so two instances can never take the same job.
+- A worker holds a **lease** (`lease-ms`). If its instance dies, the lease runs out, another instance puts the job back in the queue
+  (`recover-interval-ms`), and the job runs again: **delivery is at least once**. After `max-attempts` runs the job fails with `job_lost`.
+- A worker that was too slow and finds its job given to someone else cannot overwrite the new owner's result (counted as `superseded`).
+- A failed run with 502 or 503 (all providers down or busy) is retried with a growing pause, at the back of the queue, up to `max-attempts`.
+  A request that can never work (422, 400, 504) fails at once.
+- The job's span (`job.run`) joins the trace of the request that submitted it.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `mesh.idempotency.ttl-seconds` | `86400` | how long a finished answer is remembered |
+| `mesh.idempotency.in-progress-seconds` | `60` | how long a running request holds its key |
+| `mesh.idempotency.max-entries` | `10000` | most keys kept in memory (without Redis) |
+| `mesh.jobs.enabled` | `false` | serve `/v1/jobs` and run workers (the compose cluster turns it on, `JOBS=false` turns it off) |
+| `mesh.jobs.workers` | `4` | worker threads per instance |
+| `mesh.jobs.lease-ms` | `60000` | how long a job may run before it is taken as lost; keep it above your longest deadline |
+| `mesh.jobs.max-attempts` | `3` | runs per job, including crash recoveries |
+| `mesh.jobs.poll-ms` | `100` | how often an idle worker looks at the queue |
+| `mesh.jobs.recover-interval-ms` | `5000` | how often each instance looks for expired leases |
+| `mesh.jobs.retention-seconds` | `86400` | how long finished jobs are kept |
+| `mesh.jobs.max-queued` | `10000` | queue length at which new jobs get `queue_full` |
+
+Metrics: `mesh_idempotent_requests_total{result}`, `mesh_jobs_queued`, `mesh_jobs_running`,
+`mesh_jobs_finished_total{outcome}` (`succeeded`, `failed`, `retried`, `superseded`).
+
+### What has been checked, and what has not
+
+- **Run (automated):** the key rules (replay, in progress, mismatch, tenants, a 24-thread race with exactly one winner), the job queue
+  contract on the in-memory and the Redis backend (the Redis one needs a Redis on localhost:6379 and is skipped without one; CI starts it),
+  claims by 8 competing threads, lease expiry, `job_lost`, a slow worker that cannot overwrite the new owner, retries, tenant isolation,
+  the trace link, and two instances on one Redis (40 jobs, each done once; five jobs taken by an instance that "died" are finished by the other).
+- **Not run:** the endpoints on the compose cluster until you run the steps above; killing a real container in the middle of a job.
+- Limits: at-least-once means a job's provider call can happen twice after a crash (use `Idempotency-Key` on your side, not here, for side effects);
+  workers poll instead of blocking on Redis; there is no way to cancel a job or to list jobs; results are kept in Redis memory.
 
 ## Try it
 
@@ -852,6 +926,7 @@ With authentication off, the admin endpoints are open: demos and load tests only
 | `mesh.redis.host` / `.port` | `localhost` / `6379` | where Redis is |
 | `mesh.adaptive.*` | off | adaptive concurrency limits, see the Phase 6 section |
 | `mesh.tracing.*` | off | request spans sent to an OTLP collector, see the tracing section |
+| `mesh.idempotency.*`, `mesh.jobs.*` | see section | idempotency keys and background jobs, see the jobs section |
 | `mesh.providers.claude.enabled` | `false` | add the real Claude provider (needs `ANTHROPIC_API_KEY`) |
 | `mesh.providers.claude.model` | `claude-haiku-5-5` | model to call |
 | `mesh.providers.claude.max-tokens` | `512` | longest reply |

@@ -1,6 +1,8 @@
 package com.jyoka.modelmesh.api;
 
 import com.jyoka.modelmesh.gateway.ChatService;
+import com.jyoka.modelmesh.idempotency.Fingerprint;
+import com.jyoka.modelmesh.idempotency.IdempotencyService;
 import com.jyoka.modelmesh.provider.StreamInterruptedException;
 import com.jyoka.modelmesh.routing.RouteOptions;
 import com.jyoka.modelmesh.security.Caller;
@@ -9,6 +11,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import java.io.IOException;
 import java.util.Locale;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -20,9 +23,16 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/v1")
 public class ChatController {
     private final ChatService service;
+    private final IdempotencyService idempotency;
 
     public ChatController(ChatService service) {
+        this(service, null);
+    }
+
+    @Autowired
+    public ChatController(ChatService service, IdempotencyService idempotency) {
         this.service = service;
+        this.idempotency = idempotency;
     }
 
     /**
@@ -32,6 +42,9 @@ public class ChatController {
      * X-Max-Cost-Usd: the most this request may cost, estimated before the call (for example 0.002).
      * X-Timeout-Ms: the longest the whole request may take, retries and failover included.
      * Cache-Control: no-cache skips the cache lookup and fetches a fresh answer.
+     * Idempotency-Key: makes the request safe to repeat. The same key with the same request returns the first
+     * answer (marked Idempotent-Replay: true) and does not call a provider again; the same key while the first
+     * request is still running is a 409; the same key with a different request is a 422.
      */
     @PostMapping("/chat")
     public ChatResponse chat(@Valid @RequestBody ChatRequest request,
@@ -40,7 +53,27 @@ public class ChatController {
                              @RequestHeader(value = "X-Require", required = false) String require,
                              @RequestHeader(value = "X-Max-Cost-Usd", required = false) String maxCostUsd,
                              @RequestHeader(value = "X-Timeout-Ms", required = false) String timeoutMs,
-                             @RequestAttribute(name = Caller.ATTRIBUTE, required = false) Caller caller) {
+                             @RequestAttribute(name = Caller.ATTRIBUTE, required = false) Caller caller,
+                             @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
+                             HttpServletResponse response) {
+        if (idempotencyKey == null || idempotency == null) {
+            return chat(request, routeBy, cacheControl, require, maxCostUsd, timeoutMs, caller);
+        }
+        String tenant = caller == null ? null : caller.tenant();
+        String fingerprint = Fingerprint.of("chat", request.prompt(), request.clientId(), routeBy, require,
+                maxCostUsd, timeoutMs, cacheControl);
+        IdempotencyService.Result result = idempotency.run(tenant, idempotencyKey, fingerprint,
+                () -> ChatResponseCodec.toJson(chat(request, routeBy, cacheControl, require, maxCostUsd, timeoutMs,
+                        caller)));
+        if (result.replay() && response != null) {
+            response.setHeader("Idempotent-Replay", "true");
+        }
+        return ChatResponseCodec.fromJson(result.body());
+    }
+
+    /** Without the idempotency key. */
+    public ChatResponse chat(ChatRequest request, String routeBy, String cacheControl, String require,
+                             String maxCostUsd, String timeoutMs, Caller caller) {
         boolean bypassCache = cacheControl != null
                 && cacheControl.toLowerCase(Locale.ROOT).contains("no-cache");
         long start = System.nanoTime();

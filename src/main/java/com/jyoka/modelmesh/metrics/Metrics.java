@@ -338,6 +338,60 @@ public class Metrics {
         new TreeMap<>(providerLatency).forEach((provider, histogram) ->
                 histogramSeries(out, "mesh_provider_duration_seconds", labels("provider", provider), histogram));
         concurrencyGauges(out);
+        jobAndIdempotencyMetrics(out);
+    }
+
+    private final ConcurrentHashMap<String, LongAdder> idempotency = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, LongAdder> jobsFinished = new ConcurrentHashMap<>();
+    private volatile Supplier<long[]> jobSource = null;
+
+    /** result: new, replay, in_progress, mismatch or error (the store was unreachable). */
+    public void idempotency(String result) {
+        idempotency.computeIfAbsent(result, k -> new LongAdder()).increment();
+    }
+
+    /** outcome: succeeded, failed, retried or superseded (the job was handed to another worker meanwhile). */
+    public void jobFinished(String outcome) {
+        jobsFinished.computeIfAbsent(outcome, k -> new LongAdder()).increment();
+    }
+
+    /** The job queue tells the metrics where to read {jobs waiting, jobs being worked on}. */
+    public void setJobSource(Supplier<long[]> source) {
+        this.jobSource = source;
+    }
+
+    private void jobAndIdempotencyMetrics(StringBuilder out) {
+        if (!idempotency.isEmpty()) {
+            out.append("# HELP mesh_idempotent_requests_total Requests that carried an Idempotency-Key, by result "
+                    + "(new, replay, in_progress, mismatch, error).\n");
+            out.append("# TYPE mesh_idempotent_requests_total counter\n");
+            new TreeMap<>(idempotency).forEach((result, n) ->
+                    line(out, "mesh_idempotent_requests_total", labels("result", result), n.sum()));
+        }
+        Supplier<long[]> source = jobSource;
+        if (source != null) {
+            long[] g;
+            try {
+                g = source.get();
+            } catch (RuntimeException e) {
+                g = null; // the queue's store is unreachable right now: leave the gauges out
+            }
+            if (g != null && g.length >= 2) {
+                out.append("# HELP mesh_jobs_queued Jobs waiting for a worker.\n");
+                out.append("# TYPE mesh_jobs_queued gauge\n");
+                line(out, "mesh_jobs_queued", "", g[0]);
+                out.append("# HELP mesh_jobs_running Jobs a worker is running right now.\n");
+                out.append("# TYPE mesh_jobs_running gauge\n");
+                line(out, "mesh_jobs_running", "", g[1]);
+            }
+        }
+        if (!jobsFinished.isEmpty()) {
+            out.append("# HELP mesh_jobs_finished_total Jobs this instance has worked on, by outcome "
+                    + "(succeeded, failed, retried, superseded).\n");
+            out.append("# TYPE mesh_jobs_finished_total counter\n");
+            new TreeMap<>(jobsFinished).forEach((outcome, n) ->
+                    line(out, "mesh_jobs_finished_total", labels("outcome", outcome), n.sum()));
+        }
     }
 
     private volatile Supplier<Map<String, double[]>> concurrencySource = Map::of;
