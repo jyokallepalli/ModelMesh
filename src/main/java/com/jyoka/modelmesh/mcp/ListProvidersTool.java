@@ -35,6 +35,10 @@ public class ListProvidersTool implements McpTool {
                 "name", Map.of("type", "string"),
                 "model", Map.of("type", "string"),
                 "circuit", Map.of("type", "string"),
+                "enabled", Map.of("type", "boolean"),
+                "capabilities", Map.of("type", "array", "items", Map.of("type", "string")),
+                "maxInputTokens", Map.of("type", "integer"),
+                "priority", Map.of("type", "integer"),
                 "latencyEwmaMs", Map.of("type", "number")));
         Map<String, Object> output = new LinkedHashMap<>();
         output.put("type", "object");
@@ -44,7 +48,7 @@ public class ListProvidersTool implements McpTool {
         def.put("name", name());
         def.put("title", "List providers");
         def.put("description", "List the model providers behind the gateway with their model name, "
-                + "circuit breaker state (CLOSED is healthy, OPEN is being skipped) and recent latency.");
+                + "circuit breaker state (CLOSED is healthy, OPEN is being skipped) capabilities (to use in the chat tool require argument) and recent latency.");
         def.put("inputSchema", input);
         def.put("outputSchema", output);
         def.put("annotations", Map.of("readOnlyHint", true, "openWorldHint", false));
@@ -61,10 +65,16 @@ public class ListProvidersTool implements McpTool {
             entry.put("name", provider.name());
             entry.put("model", provider.model());
             entry.put("circuit", circuit);
+            entry.put("enabled", router.isEnabled(provider.name()));
+            entry.put("capabilities", new java.util.TreeSet<>(provider.profile().capabilities()));
+            entry.put("maxInputTokens", provider.profile().maxInputTokens());
+            entry.put("priority", provider.profile().priority());
             entry.put("latencyEwmaMs", Math.round(router.latencyEwma(provider.name()) * 10) / 10.0);
             providers.add(entry);
             text.append(provider.name()).append(" (model ").append(provider.model()).append(", circuit ")
-                    .append(circuit).append(")\n");
+                    .append(circuit).append(", capabilities ")
+                    .append(String.join(",", new java.util.TreeSet<>(provider.profile().capabilities())))
+                    .append(router.isEnabled(provider.name()) ? "" : ", switched off").append(")\n");
         }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("providers", providers);

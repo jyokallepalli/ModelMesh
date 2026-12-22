@@ -20,6 +20,7 @@ key is needed.
 - [x] Stage 11: optional real Claude provider with token and cost tracking
 - [x] Phase 1: API-key authentication, admin roles, per-tenant cache and rate limit
 - [x] Phase 2: streaming responses, normalized provider answers, token accounting per tenant
+- [x] Phase 3: capability and cost-aware routing, request deadlines, per-provider policies and concurrency caps
 - [x] Phase 4: MCP server (`POST /mcp`) exposing the gateway as tools, plus a small MCP client
 
 ## Run
@@ -449,6 +450,44 @@ java tools/StreamCheck.java --prompt="Explain TCP slow start in two sentences"
 It prints time to first piece, total time, number of pieces and the usage from the `done` event, and compares
 it with the same request through `/v1/chat`. Add `--api-key=demo-user-key` when authentication is on.
 
+## Routing policy, deadlines and cost
+
+Each provider has a **profile**: what it can do, how big a prompt it takes, what it costs, who may use it, and how many calls it may take at once. A request can ask for what it needs with three headers. All are optional.
+
+| Header | Example | Meaning |
+|---|---|---|
+| `X-Require` | `reasoning,long-context` | only providers with every listed capability may answer |
+| `X-Max-Cost-Usd` | `0.001` | skip providers whose estimated cost is above this |
+| `X-Timeout-Ms` | `800` | deadline for the whole request: attempts, retries and failover together |
+| `X-Route-By` | `cost` | strategy for the providers that remain (as before) |
+
+How a provider is chosen:
+
+1. Drop providers that are switched off, closed to this tenant, missing a capability, too small for the prompt (tokens are estimated as characters / 4), or over the budget (estimate = prompt tokens plus `mesh.routing.assumed-output-tokens`, at that provider's prices).
+2. If none is left the answer is `422 no_capable_provider`, and the message says why each one was dropped. No provider is called.
+3. Only providers with the lowest `priority` number compete by strategy for first place. The rest are fallbacks, ordered by priority and then measured latency.
+
+Deadlines: every attempt gets at most the time that is left, backoff is cut to fit, and there is no failover once time is up. The error is `504 deadline_exceeded`. A missed deadline is not the provider's fault, so it never counts against the circuit breaker. For a stream the deadline covers the whole stream: before the first piece it is a 504, after that the stream ends with an error event.
+
+Concurrency cap: with `max-concurrent` set, a provider that is full is skipped and the next one answers (metrics outcome `busy`). If every candidate is full the answer is `503`. Being full is not a failure and does not open the circuit.
+
+Cost: each answer carries `costUsd` (token usage times the answering provider's prices; a cache hit costs 0). Totals per tenant are in `/admin/metrics` as `tenantCostUsd` and in Prometheus as `mesh_tenant_cost_usd_total{tenant}`. The cache key includes the required capabilities, so an answer from a provider without a capability is never served to a request that requires it.
+
+Admin: `GET /admin/providers` lists every provider with its profile, circuit state, in-flight calls and on/off state. `POST /admin/providers/mock-a/enabled?value=false` switches one off at runtime (until restart).
+
+Limits: cost is an estimate from the configured prices (the mock prices are simulated). Requests that wait on another identical request in flight follow the first request's deadline. A client that disconnects does not cancel the provider call.
+
+Provider settings (prefix `mesh.providers.a.`, `.b.` or `.claude.`):
+
+| Property | Default (mock-a / mock-b / claude) | Meaning |
+|---|---|---|
+| `capabilities` | `chat,fast,reasoning` / `chat,cheap,long-context` / `chat,reasoning,long-context` | comma separated, case insensitive |
+| `max-input-tokens` | `4000` / `0` / `200000` | 0 = no limit |
+| `input-usd-per-mtok`, `output-usd-per-mtok` | `3.0`,`15.0` / `0.5`,`2.5` / from the Claude settings | USD per million tokens |
+| `priority` | `0` | lower is tried first |
+| `tenants` | empty | comma separated; empty = every tenant |
+| `max-concurrent` | `0` | 0 = no cap |
+
 ## MCP (Model Context Protocol)
 
 The gateway is also an MCP server, so an MCP-capable agent or app can use it as a tool instead of calling
@@ -457,7 +496,7 @@ so every tool call runs as the key's tenant: its rate limit, its cache and its t
 
 | Tool | Who | What it does |
 |---|---|---|
-| `chat` | any key | send a prompt through the gateway (arguments: `prompt`, optional `route_by` = `cost` or `latency`, optional `bypass_cache`); returns the text plus provider, model, finish reason, cache status and token usage |
+| `chat` | any key | send a prompt through the gateway (arguments: `prompt`, optional `route_by` = `cost` or `latency`, optional `bypass_cache`, and the Phase 3 options `require` (list of capabilities), `max_cost_usd` and `timeout_ms`); returns the text plus provider, model, finish reason, cache status, token usage and `costUsd`. Unmet requirements, budgets and deadlines come back as tool errors (`no_capable_provider`, `deadline_exceeded`) |
 | `list_providers` | any key | providers with their model, circuit breaker state and recent latency |
 | `gateway_stats` | admin keys | the numbers from `/admin/metrics` |
 
@@ -491,6 +530,7 @@ It discovers the server, lists the tools, calls `list_providers` and then `chat`
 ```
 java tools/McpClient.java tools
 java tools/McpClient.java call chat prompt="why is the sky blue" route_by=cost
+java tools/McpClient.java call chat prompt="think it through" require=reasoning max_cost_usd=0.01 timeout_ms=800
 java tools/McpClient.java --api-key=demo-admin-key call gateway_stats
 java tools/McpClient.java --legacy discover
 ```
@@ -558,6 +598,9 @@ With authentication off, the admin endpoints are open: demos and load tests only
 | `mesh.providers.a.latency-ms` / `.b.latency-ms` | `50` / `120` | simulated latency |
 | `mesh.providers.a.failure-rate` / `.b.failure-rate` | `0.0` | chance (0 to 1) that a call fails |
 | `mesh.providers.a.cost` / `.b.cost` | `1.0` / `0.5` | relative price per request |
+| `mesh.routing.assumed-output-tokens` | `256` | output size assumed when estimating cost before a call |
+| `mesh.deadline.default-ms` | `0` | deadline for requests that send none (0 = none) |
+| `mesh.deadline.max-ms` | `0` | ceiling on any deadline (0 = none) |
 | `mesh.resilience.timeout-ms` | `1000` | per-attempt timeout |
 | `mesh.resilience.max-attempts` | `3` | total tries per provider, including the first |
 | `mesh.resilience.initial-backoff-ms` | `100` | backoff before the first retry |

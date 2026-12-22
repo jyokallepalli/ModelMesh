@@ -4,6 +4,8 @@ import com.jyoka.modelmesh.api.ApiExceptionHandler;
 import com.jyoka.modelmesh.api.ChatRequest;
 import com.jyoka.modelmesh.gateway.ChatService;
 import com.jyoka.modelmesh.security.Caller;
+import com.jyoka.modelmesh.routing.RouteOptions;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -34,8 +36,24 @@ public class ChatTool implements McpTool {
         Map<String, Object> bypass = new LinkedHashMap<>();
         bypass.put("type", "boolean");
         bypass.put("description", "Optional. Skip the response cache and ask a provider again.");
+        Map<String, Object> require = new LinkedHashMap<>();
+        require.put("type", "array");
+        require.put("items", Map.of("type", "string"));
+        require.put("description", "Optional. Capabilities the answering provider must have, such as "
+                + "\"reasoning\" or \"long-context\". Use list_providers to see what exists.");
+        Map<String, Object> maxCost = new LinkedHashMap<>();
+        maxCost.put("type", "number");
+        maxCost.put("exclusiveMinimum", 0);
+        maxCost.put("description", "Optional. Largest estimated cost in US dollars; dearer providers are skipped.");
+        Map<String, Object> timeout = new LinkedHashMap<>();
+        timeout.put("type", "integer");
+        timeout.put("minimum", 1);
+        timeout.put("description", "Optional. Deadline in milliseconds for the whole request, retries included.");
         Map<String, Object> properties = new LinkedHashMap<>();
         properties.put("prompt", prompt);
+        properties.put("require", require);
+        properties.put("max_cost_usd", maxCost);
+        properties.put("timeout_ms", timeout);
         properties.put("route_by", routeBy);
         properties.put("bypass_cache", bypass);
         Map<String, Object> input = new LinkedHashMap<>();
@@ -58,6 +76,7 @@ public class ChatTool implements McpTool {
         outProps.put("cache", Map.of("type", "string"));
         outProps.put("attempts", Map.of("type", "integer"));
         outProps.put("failovers", Map.of("type", "integer"));
+        outProps.put("costUsd", Map.of("type", "number"));
         outProps.put("usage", usage);
         Map<String, Object> output = new LinkedHashMap<>();
         output.put("type", "object");
@@ -101,11 +120,36 @@ public class ChatTool implements McpTool {
             return Result.failure("The argument 'bypass_cache' must be true or false.");
         }
         boolean bypass = Boolean.TRUE.equals(bypassValue);
+        String require = null;
+        Object requireValue = arguments.get("require");
+        if (requireValue instanceof List<?> items) {
+            List<String> names = new ArrayList<>();
+            for (Object item : items) {
+                if (!(item instanceof String name)) {
+                    return Result.failure("The argument 'require' must be a list of strings.");
+                }
+                names.add(name);
+            }
+            require = String.join(",", names);
+        } else if (requireValue != null) {
+            return Result.failure("The argument 'require' must be a list of strings.");
+        }
+        Object maxCostValue = arguments.get("max_cost_usd");
+        if (maxCostValue != null && !(maxCostValue instanceof Number)) {
+            return Result.failure("The argument 'max_cost_usd' must be a number.");
+        }
+        Object timeoutValue = arguments.get("timeout_ms");
+        if (timeoutValue != null && !(timeoutValue instanceof Number)) {
+            return Result.failure("The argument 'timeout_ms' must be a whole number of milliseconds.");
+        }
         String tenant = caller == null ? null : caller.tenant();
 
         ChatService.ChatResult result;
         try {
-            result = service.handle(new ChatRequest(text, null), routeBy, bypass, tenant);
+            RouteOptions options = RouteOptions.fromHeaders(routeBy, require,
+                    maxCostValue == null ? null : maxCostValue.toString(),
+                    timeoutValue == null ? null : plain(timeoutValue), tenant);
+            result = service.ask(new ChatRequest(text, null), options, bypass);
         } catch (RuntimeException e) {
             ApiExceptionHandler.Rendered rendered = ApiExceptionHandler.describe(e);
             if (rendered == null) {
@@ -113,7 +157,9 @@ public class ChatTool implements McpTool {
             }
             String hint = rendered.retryAfterSeconds() > 0
                     ? " Try again in " + rendered.retryAfterSeconds() + " s." : "";
-            return Result.failure(rendered.code() + ": " + rendered.message() + hint);
+            String message = rendered.message().replace("X-Timeout-Ms", "timeout_ms")
+                    .replace("X-Max-Cost-Usd", "max_cost_usd").replace("X-Require", "require");
+            return Result.failure(rendered.code() + ": " + message + hint);
         }
         Map<String, Object> usage = new LinkedHashMap<>();
         usage.put("inputTokens", result.usage().inputTokens());
@@ -127,7 +173,16 @@ public class ChatTool implements McpTool {
         out.put("cache", result.cache());
         out.put("attempts", result.attempts());
         out.put("failovers", result.failovers());
+        out.put("costUsd", result.costUsd());
         out.put("usage", usage);
         return Result.ok(result.text(), out);
+    }
+
+    /** 800 and 800.0 are the same whole number in JSON; 800.5 is passed on as is and rejected as invalid. */
+    private static String plain(Object number) {
+        if (number instanceof Double d && d == Math.rint(d) && !Double.isInfinite(d)) {
+            return String.valueOf(d.longValue());
+        }
+        return number.toString();
     }
 }

@@ -21,10 +21,11 @@ import java.util.Map;
  *   java tools/McpClient.java tools
  *   java tools/McpClient.java call list_providers
  *   java tools/McpClient.java call chat prompt="why is the sky blue" route_by=cost bypass_cache=true
+ *   java tools/McpClient.java call chat prompt="think about it" require=reasoning timeout_ms=800 max_cost_usd=0.01
  *
  * Options (before the command): --url=http://localhost:8080/mcp  --api-key=KEY  --legacy
- * Values in key=value pairs: true/false and whole numbers are sent as JSON booleans and numbers,
- * anything else as a string.
+ * Values in key=value pairs: true/false, whole numbers and decimals are sent as JSON booleans and
+ * numbers, anything else as a string. require=a,b is sent as a list.
  */
 public class McpClient {
     static final String MODERN = "2026-07-28";
@@ -342,6 +343,11 @@ public class McpClient {
                 parsed = Boolean.valueOf(value);
             } else if (value.matches("-?\\d{1,15}")) {
                 parsed = Long.valueOf(value);
+            } else if (value.matches("-?\\d{1,15}\\.\\d{1,15}")) {
+                parsed = Double.valueOf(value);
+            }
+            if (pair.substring(0, eq).equals("require")) {
+                parsed = List.of(value.split("\\s*,\\s*"));
             }
             arguments.put(pair.substring(0, eq), parsed);
         }

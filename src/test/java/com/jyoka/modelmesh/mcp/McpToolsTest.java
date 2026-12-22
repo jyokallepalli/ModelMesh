@@ -8,6 +8,7 @@ import com.jyoka.modelmesh.gateway.ChatService;
 import com.jyoka.modelmesh.gateway.Gateway;
 import com.jyoka.modelmesh.metrics.Metrics;
 import com.jyoka.modelmesh.provider.MockProvider;
+import com.jyoka.modelmesh.provider.ProviderProfile;
 import com.jyoka.modelmesh.ratelimit.RateLimiter;
 import com.jyoka.modelmesh.resilience.CircuitBreakers;
 import com.jyoka.modelmesh.resilience.ResilientCaller;
@@ -17,6 +18,7 @@ import com.jyoka.modelmesh.security.Role;
 import com.jyoka.modelmesh.util.MiniJson;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -33,6 +35,8 @@ class McpToolsTest {
     private McpServer server(RateLimiter limiter) {
         MockProvider a = new MockProvider("mock-a", 0, 0.0, 1.0);
         MockProvider b = new MockProvider("mock-b", 0, 0.0, 0.5);
+        a.setProfile(new ProviderProfile(Set.of("chat", "fast", "reasoning"), 4000, 3.0, 15.0, 0, Set.of(), 0));
+        b.setProfile(new ProviderProfile(Set.of("chat", "cheap", "long-context"), 0, 0.5, 2.5, 0, Set.of(), 0));
         Router router = new Router(List.of(a, b), "round-robin");
         CircuitBreakers breakers = new CircuitBreakers(5, 60_000);
         ResponseCache cache = new ResponseCache(100, 60_000);
@@ -176,5 +180,90 @@ class McpToolsTest {
             assertThat(String.valueOf(t.get("description"))).isNotBlank();
             assertThat(((Map<?, ?>) t.get("inputSchema")).get("type")).isEqualTo("object");
         }
+    }
+
+    private static String firstText(Map<?, ?> result) {
+        return String.valueOf(((Map<?, ?>) ((List<?>) result.get("content")).get(0)).get("text"));
+    }
+
+    @Test
+    void chatCanRequireACapability() {
+        McpServer s = server(new RateLimiter(1000, 1000));
+
+        Map<?, ?> reasoning = call(s, "chat", "{\"prompt\":\"think\",\"require\":[\"reasoning\"]}", USER);
+        Map<?, ?> longContext = call(s, "chat", "{\"prompt\":\"long\",\"require\":[\"long-context\"]}", USER);
+
+        assertThat(((Map<?, ?>) reasoning.get("structuredContent")).get("provider")).isEqualTo("mock-a");
+        assertThat(((Map<?, ?>) longContext.get("structuredContent")).get("provider")).isEqualTo("mock-b");
+        assertThat(((Map<?, ?>) reasoning.get("structuredContent")).get("costUsd")).isInstanceOf(Number.class);
+    }
+
+    @Test
+    void anImpossibleRequirementIsAToolErrorNotAProtocolError() {
+        Map<?, ?> result = call(server(new RateLimiter(1000, 1000)), "chat",
+                "{\"prompt\":\"x\",\"require\":[\"reasoning\",\"long-context\"]}", USER);
+
+        assertThat(result.get("isError")).isEqualTo(true);
+        assertThat(firstText(result)).startsWith("no_capable_provider");
+    }
+
+    @Test
+    void aBudgetThatNobodyMeetsIsAToolError() {
+        Map<?, ?> result = call(server(new RateLimiter(1000, 1000)), "chat",
+                "{\"prompt\":\"x\",\"max_cost_usd\":0.000001}", USER);
+
+        assertThat(result.get("isError")).isEqualTo(true);
+        assertThat(firstText(result)).startsWith("no_capable_provider").contains("over the budget");
+    }
+
+    @Test
+    void aBudgetThatOneProviderMeetsPicksThatProvider() {
+        Map<?, ?> result = call(server(new RateLimiter(1000, 1000)), "chat",
+                "{\"prompt\":\"short\",\"max_cost_usd\":0.001}", USER);
+
+        assertThat(((Map<?, ?>) result.get("structuredContent")).get("provider")).isEqualTo("mock-b");
+    }
+
+    @Test
+    void wholeNumbersAndFractionsFor_timeout_msAreHandled() {
+        McpServer s = server(new RateLimiter(1000, 1000));
+
+        Map<?, ?> fine = call(s, "chat", "{\"prompt\":\"a\",\"timeout_ms\":5000}", USER);
+        Map<?, ?> whole = call(s, "chat", "{\"prompt\":\"b\",\"timeout_ms\":5000.0}", USER);
+        Map<?, ?> fraction = call(s, "chat", "{\"prompt\":\"c\",\"timeout_ms\":5.5}", USER);
+        Map<?, ?> negative = call(s, "chat", "{\"prompt\":\"d\",\"timeout_ms\":-1}", USER);
+
+        assertThat(fine.get("isError")).isEqualTo(false);
+        assertThat(whole.get("isError")).isEqualTo(false);
+        assertThat(fraction.get("isError")).isEqualTo(true);
+        assertThat(firstText(fraction)).startsWith("invalid_request");
+        assertThat(negative.get("isError")).isEqualTo(true);
+        assertThat(firstText(negative)).contains("timeout_ms").doesNotContain("X-Timeout-Ms");
+    }
+
+    @Test
+    void badArgumentTypesForTheNewOptionsAreToolErrors() {
+        McpServer s = server(new RateLimiter(1000, 1000));
+
+        assertThat(firstText(call(s, "chat", "{\"prompt\":\"x\",\"require\":\"reasoning\"}", USER)))
+                .contains("'require' must be a list of strings");
+        assertThat(firstText(call(s, "chat", "{\"prompt\":\"x\",\"require\":[1]}", USER)))
+                .contains("'require' must be a list of strings");
+        assertThat(firstText(call(s, "chat", "{\"prompt\":\"x\",\"max_cost_usd\":\"cheap\"}", USER)))
+                .contains("'max_cost_usd' must be a number");
+        assertThat(firstText(call(s, "chat", "{\"prompt\":\"x\",\"timeout_ms\":\"soon\"}", USER)))
+                .contains("'timeout_ms' must be a whole number");
+    }
+
+    @Test
+    void listProvidersShowsCapabilitiesAndPolicy() {
+        Map<?, ?> result = call(server(new RateLimiter(1000, 1000)), "list_providers", "{}", USER);
+
+        List<?> providers = (List<?>) ((Map<?, ?>) result.get("structuredContent")).get("providers");
+        Map<?, ?> first = (Map<?, ?>) providers.get(0);
+        assertThat(first.get("enabled")).isEqualTo(true);
+        assertThat(first.get("capabilities")).isEqualTo(List.of("chat", "fast", "reasoning"));
+        assertThat(((Number) first.get("maxInputTokens")).intValue()).isEqualTo(4000);
+        assertThat(((Number) first.get("priority")).intValue()).isZero();
     }
 }
