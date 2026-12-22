@@ -56,6 +56,10 @@ public class PolicyController {
             entry.put("priority", profile.priority());
             entry.put("tenants", profile.tenants());
             entry.put("maxConcurrent", profile.maxConcurrent());
+            var limiter = gateway.adaptiveLimiter(provider.name());
+            entry.put("adaptiveLimit", limiter == null ? null : Math.round(limiter.limit() * 10) / 10.0);
+            entry.put("shed", limiter == null ? null : limiter.rejected());
+            entry.put("baselineMs", limiter == null || limiter.baselineMs() < 0 ? null : limiter.baselineMs());
             list.add(entry);
         }
         Map<String, Object> out = new LinkedHashMap<>();

@@ -23,6 +23,7 @@ key is needed.
 - [x] Phase 3: capability and cost-aware routing, request deadlines, per-provider policies and concurrency caps
 - [x] Phase 4: MCP server (`POST /mcp`) exposing the gateway as tools, plus a small MCP client
 - [x] Phase 5: multi-instance cluster (Compose + nginx), Kubernetes manifests, open-loop load generator, failure scenarios
+- [x] Phase 6, step 1: adaptive concurrency limits and load shedding
 
 ## Run
 
@@ -557,9 +558,11 @@ client.
 | One instance killed (`kill -9`) and restarted under load | **Run** on the same 3 processes, calling them directly with no load balancer: only the requests sent to the dead instance failed (about a third while it was down), and traffic returned after the restart. |
 | Redis killed and restarted under load | **Run**: 0 of 1,000 requests failed. |
 | Kubernetes manifests in `deploy/k8s` | **Schema-checked only**: rendered with kustomize 5.4.3 and validated with kubeconform (strict) against the Kubernetes 1.29 and 1.31 schemas. Never applied to a cluster. |
-| Compose cluster file | **Parsed** with `docker compose config`. Never started. |
-| `nginx.conf`, the Docker image with a non-root user, the `cluster` profile's probe endpoints, `X-Served-By` inside the real Spring app | **Not run.** They are written to follow the documented behaviour; your first run of the steps below is their first test. |
-| Pod behaviour: probes, rolling restart, disruption budget, graceful shutdown | **Not run.** No Kubernetes in the build environment. |
+| Compose cluster (3 gateways, nginx, Redis) | **Run on a Windows 11 machine with Docker Desktop.** All containers started; a request through nginx came back with `X-Served-By: gateway1` and the `cluster` profile was active in the logs. |
+| Docker image with a non-root user, `nginx.conf`, `X-Served-By` inside the real Spring app | **Run** (same machine): the image built and ran, nginx balanced across the gateways. |
+| One gateway stopped and started again under load, through nginx | **Run**: `LoadGen` at 100 requests/s for 40 s, `gateway2` stopped at t=10 s and started at t=25 s. 3,999 of 4,000 requests succeeded. The one failure was a `502` for a request already inside `gateway2` when it stopped: nginx does not retry a POST that was already sent. `gateway1` and `gateway3` answered 1,671 requests each, `gateway2` answered 657. |
+| Redis stopped under load on the compose cluster, health status `(healthy)` in `docker compose ps` | **Not reported yet.** The three-process Redis test above covers the behaviour; the compose run of it has not been recorded. |
+| Pod behaviour: probes, rolling restart, disruption budget, graceful shutdown | **Not run.** No Kubernetes was available; the manifests are only schema-checked. |
 
 The three-process runs used the gateway's core classes (the same `ChatService`, `Gateway`, Redis limiter and cache) in a
 small HTTP wrapper, not the Spring Boot application itself.
@@ -654,6 +657,61 @@ java loadgen\LoadGen.java --url=http://localhost:8080/v1/chat --rate=100 --secon
 - `/admin` is open when authentication is off. Anything beyond local use needs `mesh.auth.enabled=true`.
 - A single Redis pod is not highly available; a Redis Sentinel or cluster setup is outside this project.
 
+## Adaptive concurrency limits and load shedding (Phase 6)
+
+A fixed `max-concurrent` needs someone to know the right number. This feature finds it. With `mesh.adaptive.enabled=true`
+every provider gets its own limit on how many calls may be in flight, and the limit moves by itself:
+
+- The gateway watches how long each provider takes. The lowest latency seen in the last two windows (10 s each by default) is the baseline, the speed of an unloaded provider.
+- A call slower than baseline x `tolerance` (1.5) is a sign that calls are queueing at the provider. The limit is multiplied by `backoff` (0.9), at most once per baseline-length interval so one burst does not collapse it.
+- A fast call, made while the provider is at least half full, adds `1/limit`. The limit grows only when it is being used.
+- A provider timeout counts as overload. Retried calls, streams and calls cut short by a deadline release their slot and teach nothing.
+- A call over the limit is refused at once, without waiting. The gateway tries the next provider; if all are full, the client gets `503` with code `overloaded` and `Retry-After: 1`. The metrics outcome is `shed`. An open circuit stays a plain `503 unavailable`.
+
+This is the AIMD rule (additive increase, multiplicative decrease) that TCP congestion control uses, applied to a provider's concurrency.
+
+### Measured: 400 requests/s against a provider that can do 200
+
+Run with real HTTP and `LoadGen` (open loop, 15 s). The mock provider has a base latency of 40 ms and a capacity of 8
+concurrent calls (`POST /admin/providers/{name}/capacity?value=8`): beyond 8 at once, every call slows down in proportion,
+as a saturated server does. The gateway timeout is 1 s.
+
+| | limits off | `mesh.adaptive.enabled=true` |
+|---|---|---|
+| Answered with 2xx | 996 of 6,000 (17%) | 2,600 of 6,000 (43%) |
+| Failures | 504 x 3,372, 503 x 1,632 | 503 `overloaded` x 3,400 |
+| 2xx latency p50 / p99 | 578 ms / 1,075 ms | 61 ms / 321 ms |
+| Steady state (seconds 2 to 14) | 0 to 316 answers per second, most seconds zero | 192 to 195 answers per second, p99 about 70 ms |
+
+Without limits the provider is flooded, everything queues, almost every call times out and throughput collapses
+below the provider's real capacity. With the limit the gateway settles at about the provider's capacity (about 193 per
+second out of 200), answers those quickly and refuses the rest immediately. The first two seconds are the learning
+period: the limit starts at 20 and has to come down to about 8.
+
+This was run on one machine against the mock provider, with the capacity model above. It shows the control loop works; it
+does not show how a real model API behaves. See the limits below.
+
+### Settings
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `mesh.adaptive.enabled` | `false` | turn adaptive limits on |
+| `mesh.adaptive.initial-limit` | `20` | starting limit per provider |
+| `mesh.adaptive.min-limit` / `.max-limit` | `2` / `500` | the limit never leaves this range |
+| `mesh.adaptive.tolerance` | `1.5` | how much slower than the baseline counts as overload |
+| `mesh.adaptive.backoff` | `0.9` | multiplier on overload |
+| `mesh.adaptive.window-ms` | `10000` | window for the baseline (the lowest latency of the last two windows) |
+
+`GET /admin/providers` shows `adaptiveLimit`, `shed` and `baselineMs` per provider (null when the feature is off). `/metrics`
+has `mesh_provider_inflight{provider}` always and `mesh_provider_concurrency_limit{provider}` when the feature is on.
+
+### Limits of this approach
+
+- Latency is a noisy signal for language models, because a longer answer takes longer even when the provider is healthy. The tolerance of 1.5 and the baseline taken as the minimum make this work for the mock; real traffic with very different reply lengths may need a larger `tolerance`. Not tested against a real provider.
+- Cold start: a provider that is already overloaded when the gateway starts has an inflated baseline and looks normal.
+- Streams hold a slot but do not feed the latency estimate.
+- The limit is per instance. With several instances each learns its own, so the provider sees the sum.
+
 ## Try it
 
 Cache and rate limit (with authentication off, the default):
@@ -725,6 +783,7 @@ With authentication off, the admin endpoints are open: demos and load tests only
 | `mesh.mcp.allowed-origins` | empty | browser origins allowed to call `/mcp`, comma separated |
 | `mesh.redis.enabled` | `false` | keep the rate limit and cache in Redis (shared by instances) |
 | `mesh.redis.host` / `.port` | `localhost` / `6379` | where Redis is |
+| `mesh.adaptive.*` | off | adaptive concurrency limits, see the Phase 6 section |
 | `mesh.providers.claude.enabled` | `false` | add the real Claude provider (needs `ANTHROPIC_API_KEY`) |
 | `mesh.providers.claude.model` | `claude-haiku-5-5` | model to call |
 | `mesh.providers.claude.max-tokens` | `512` | longest reply |

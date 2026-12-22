@@ -7,6 +7,8 @@ import com.jyoka.modelmesh.provider.DeadlineExceededException;
 import com.jyoka.modelmesh.provider.Completion;
 import com.jyoka.modelmesh.provider.Provider;
 import com.jyoka.modelmesh.provider.ProviderBusyException;
+import com.jyoka.modelmesh.resilience.AdaptiveLimiter;
+import com.jyoka.modelmesh.resilience.AdaptiveLimits;
 import com.jyoka.modelmesh.provider.ProviderException;
 import com.jyoka.modelmesh.provider.ProviderTimeoutException;
 import com.jyoka.modelmesh.provider.StreamInterruptedException;
@@ -22,6 +24,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -71,6 +75,7 @@ public class Gateway implements AutoCloseable {
     private volatile long hedgeDelayMs;
     private final long defaultDeadlineMs;
     private final long maxDeadlineMs;
+    private final AdaptiveLimits adaptive;
 
     public Gateway(Router router, ResilientCaller caller, CircuitBreakers breakers) {
         this(router, caller, breakers, new Metrics(), 0);
@@ -89,11 +94,20 @@ public class Gateway implements AutoCloseable {
      * defaultDeadlineMs is the time limit for a request that does not ask for one (0 = none);
      * maxDeadlineMs is the longest limit anyone may ask for or get (0 = no ceiling).
      */
+    public Gateway(Router router, ResilientCaller caller, CircuitBreakers breakers, Metrics metrics,
+                   long hedgeDelayMs, long defaultDeadlineMs, long maxDeadlineMs) {
+        this(router, caller, breakers, metrics, hedgeDelayMs, defaultDeadlineMs, maxDeadlineMs,
+                AdaptiveLimits.disabled());
+    }
+
+    /** adaptive: per-provider limits that learn from latency (see {@link AdaptiveLimiter}); may be disabled. */
     @Autowired
     public Gateway(Router router, ResilientCaller caller, CircuitBreakers breakers, Metrics metrics,
                    @Value("${mesh.hedge.delay-ms:0}") long hedgeDelayMs,
                    @Value("${mesh.deadline.default-ms:0}") long defaultDeadlineMs,
-                   @Value("${mesh.deadline.max-ms:0}") long maxDeadlineMs) {
+                   @Value("${mesh.deadline.max-ms:0}") long maxDeadlineMs,
+                   AdaptiveLimits adaptive) {
+        this.adaptive = adaptive;
         this.router = router;
         this.caller = caller;
         this.breakers = breakers;
@@ -101,6 +115,27 @@ public class Gateway implements AutoCloseable {
         this.hedgeDelayMs = Math.max(0, hedgeDelayMs);
         this.defaultDeadlineMs = Math.max(0, defaultDeadlineMs);
         this.maxDeadlineMs = Math.max(0, maxDeadlineMs);
+        metrics.setConcurrencySource(this::concurrencyGauges);
+    }
+
+    /** provider -> {adaptive limit or -1 when off, calls in flight}, for the metrics. */
+    private Map<String, double[]> concurrencyGauges() {
+        Map<String, double[]> out = new LinkedHashMap<>();
+        for (Provider p : router.providers()) {
+            out.put(p.name(), new double[] {adaptiveLimit(p.name()), inFlight(p.name())});
+        }
+        return out;
+    }
+
+    /** The current adaptive concurrency limit of a provider, or -1 when adaptive limits are off. */
+    public double adaptiveLimit(String provider) {
+        AdaptiveLimiter limiter = adaptive.forProvider(provider);
+        return limiter == null ? -1 : limiter.limit();
+    }
+
+    /** The adaptive limiter of a provider (null when adaptive limits are off), for the admin view. */
+    public AdaptiveLimiter adaptiveLimiter(String provider) {
+        return adaptive.forProvider(provider);
     }
 
     /** How many calls to this provider are in flight right now. */
@@ -124,18 +159,39 @@ public class Gateway implements AutoCloseable {
         return ms > 0 ? Deadline.after(ms) : Deadline.NONE;
     }
 
-    /** Takes a slot for a call to this provider, or says it is full (only if the provider has a limit). */
-    private boolean acquire(Provider provider) {
+    private enum Refusal { NONE, BUSY, SHED }
+
+    /**
+     * Takes a slot for a call to this provider. BUSY: it has a fixed concurrency limit (its profile) and is full.
+     * SHED: its adaptive limit says it is overloaded. Either way the provider must not be called.
+     */
+    private Refusal acquire(Provider provider) {
         AtomicInteger n = inFlight.computeIfAbsent(provider.name(), k -> new AtomicInteger());
         int max = provider.profile().maxConcurrent();
         if (max > 0 && n.incrementAndGet() > max) {
             n.decrementAndGet();
-            return false;
+            return Refusal.BUSY;
         }
         if (max <= 0) {
             n.incrementAndGet();
         }
-        return true;
+        AdaptiveLimiter limiter = adaptive.forProvider(provider.name());
+        if (limiter != null && !limiter.tryAcquire()) {
+            n.decrementAndGet();
+            return Refusal.SHED;
+        }
+        return Refusal.NONE;
+    }
+
+    private ProviderBusyException refused(Provider provider, Refusal why) {
+        if (why == Refusal.SHED) {
+            metrics.providerCall(provider.name(), "shed", 0);
+            return new ProviderBusyException(provider.name() + " is overloaded and shedding load (adaptive limit "
+                    + (int) adaptiveLimit(provider.name()) + " concurrent calls)");
+        }
+        metrics.providerCall(provider.name(), "busy", 0);
+        return new ProviderBusyException(provider.name() + " is at its limit of "
+                + provider.profile().maxConcurrent() + " concurrent calls");
     }
 
     private void release(Provider provider) {
@@ -255,15 +311,24 @@ public class Gateway implements AutoCloseable {
 
     private GatewayResult callProvider(Provider provider, ChatRequest request, int failoversSoFar,
                                        Deadline deadline) {
-        if (!acquire(provider)) {
-            metrics.providerCall(provider.name(), "busy", 0);
-            throw new ProviderBusyException(provider.name() + " is at its limit of "
-                    + provider.profile().maxConcurrent() + " concurrent calls");
+        Refusal refusal = acquire(provider);
+        if (refusal != Refusal.NONE) {
+            throw refused(provider, refusal);
         }
+        AdaptiveLimiter limiter = adaptive.forProvider(provider.name());
+        boolean learned = false;
         long start = System.nanoTime();
         try {
             CallResult result = caller.call(provider, request, breakers.forProvider(provider.name()), deadline);
             long ms = (System.nanoTime() - start) / 1_000_000;
+            if (limiter != null) {
+                learned = true;
+                if (result.attempts() == 1) {
+                    limiter.onSuccess(ms); // a retried call's time includes backoff, so it says nothing about load
+                } else {
+                    limiter.release();
+                }
+            }
             router.recordLatency(provider.name(), ms);
             metrics.providerCall(provider.name(), "success", ms);
             return new GatewayResult(result.text(), provider.name(), result.attempts(), failoversSoFar,
@@ -274,10 +339,20 @@ public class Gateway implements AutoCloseable {
         } catch (CircuitOpenException e) {
             metrics.providerCall(provider.name(), "circuit_open", 0);
             throw e;
+        } catch (ProviderTimeoutException e) {
+            metrics.providerCall(provider.name(), "failure", (System.nanoTime() - start) / 1_000_000);
+            if (limiter != null && !learned) {
+                learned = true;
+                limiter.onOverload();
+            }
+            throw e;
         } catch (ProviderException e) {
             metrics.providerCall(provider.name(), "failure", (System.nanoTime() - start) / 1_000_000);
             throw e;
         } finally {
+            if (limiter != null && !learned) {
+                limiter.release();
+            }
             release(provider);
         }
     }
@@ -328,14 +403,17 @@ public class Gateway implements AutoCloseable {
             metrics.providerCall(provider.name(), "circuit_open", 0);
             throw new CircuitOpenException(provider.name() + " circuit is open");
         }
-        if (!acquire(provider)) {
-            metrics.providerCall(provider.name(), "busy", 0);
-            throw new ProviderBusyException(provider.name() + " is at its limit of "
-                    + provider.profile().maxConcurrent() + " concurrent calls");
+        Refusal refusal = acquire(provider);
+        if (refusal != Refusal.NONE) {
+            throw refused(provider, refusal);
         }
         try {
             return streamAcquired(provider, request, failoversSoFar, sink, deadline, breaker);
         } finally {
+            AdaptiveLimiter limiter = adaptive.forProvider(provider.name());
+            if (limiter != null) {
+                limiter.release(); // a stream takes a slot but its long, variable length says nothing about load
+            }
             release(provider);
         }
     }
@@ -423,6 +501,7 @@ public class Gateway implements AutoCloseable {
     private static final class Failures {
         private final List<String> messages = new ArrayList<>();
         private ProviderException lastReal;
+        private boolean sawBusy;
 
         synchronized void add(Throwable error) {
             Throwable t = error;
@@ -430,6 +509,9 @@ public class Gateway implements AutoCloseable {
                 t = t.getCause();
             }
             messages.add(t.getMessage());
+            if (t instanceof ProviderBusyException) {
+                sawBusy = true;
+            }
             if (t instanceof ProviderException pe && !(t instanceof CircuitOpenException)) {
                 lastReal = pe;
             }
@@ -438,7 +520,9 @@ public class Gateway implements AutoCloseable {
         synchronized ProviderException toException() {
             String message = "all providers failed: " + String.join("; ", messages);
             if (lastReal == null) {
-                return new CircuitOpenException(message);
+                // nothing was really tried: providers were skipped. If any was full or shedding load the
+                // client should be told to come back shortly (503 + Retry-After), not that a circuit is open.
+                return sawBusy ? new ProviderBusyException(message) : new CircuitOpenException(message);
             }
             if (lastReal instanceof ProviderTimeoutException) {
                 return new ProviderTimeoutException(message);

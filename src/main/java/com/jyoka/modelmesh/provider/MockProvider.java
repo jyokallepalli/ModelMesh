@@ -3,6 +3,7 @@ package com.jyoka.modelmesh.provider;
 import com.jyoka.modelmesh.api.ChatRequest;
 import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 /**
@@ -21,6 +22,8 @@ public class MockProvider implements Provider {
     private final double cost;
     private volatile long chunkDelayMs = 15;
     private volatile int cutStreamAfter = -1;
+    private volatile int capacity;
+    private final AtomicInteger active = new AtomicInteger();
 
     public MockProvider(String name, long latencyMs, double failureRate) {
         this(name, latencyMs, failureRate, 1.0);
@@ -102,6 +105,20 @@ public class MockProvider implements Provider {
         return cutStreamAfter;
     }
 
+    /**
+     * Gives the provider a limited capacity, like a real model server: up to this many calls run at full speed,
+     * and beyond that every call slows down in proportion (30 calls on a capacity of 10 take three times as long).
+     * It is what makes overload visible with a mock: the more that arrives, the slower all of it gets.
+     * 0 means unlimited, which is the default.
+     */
+    public void setCapacity(int capacity) {
+        this.capacity = Math.max(0, capacity);
+    }
+
+    public int capacity() {
+        return capacity;
+    }
+
     @Override
     public String chat(ChatRequest request) {
         waitAndMaybeFail();
@@ -141,7 +158,16 @@ public class MockProvider implements Provider {
         if (slowRate > 0 && ThreadLocalRandom.current().nextDouble() < slowRate) {
             sleepMs = slowMs;
         }
-        pause(sleepMs);
+        int limit = capacity;
+        int running = active.incrementAndGet();
+        try {
+            if (limit > 0 && running > limit) {
+                sleepMs = Math.round(sleepMs * (double) running / limit);
+            }
+            pause(sleepMs);
+        } finally {
+            active.decrementAndGet();
+        }
         if (ThreadLocalRandom.current().nextDouble() < failureRate) {
             throw new ProviderException(name + " failed");
         }

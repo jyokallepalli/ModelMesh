@@ -7,6 +7,7 @@ import java.util.StringJoiner;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Supplier;
 import org.springframework.stereotype.Component;
 
 /**
@@ -323,7 +324,7 @@ public class Metrics {
         histogramSeries(out, "mesh_request_duration_seconds", "", requestLatency);
 
         out.append("# HELP mesh_provider_calls_total Calls per provider by result "
-                + "(success, failure, circuit_open, busy, deadline).\n");
+                + "(success, failure, circuit_open, busy, shed, deadline).\n");
         out.append("# TYPE mesh_provider_calls_total counter\n");
         providerCalls.entrySet().stream()
                 .sorted(Comparator.comparing((Map.Entry<CallKey, LongAdder> e) -> e.getKey().provider())
@@ -336,6 +337,34 @@ public class Metrics {
         out.append("# TYPE mesh_provider_duration_seconds histogram\n");
         new TreeMap<>(providerLatency).forEach((provider, histogram) ->
                 histogramSeries(out, "mesh_provider_duration_seconds", labels("provider", provider), histogram));
+        concurrencyGauges(out);
+    }
+
+    private volatile Supplier<Map<String, double[]>> concurrencySource = Map::of;
+
+    /** The gateway tells the metrics where to read, per provider, {adaptive limit (-1 = off), calls in flight}. */
+    public void setConcurrencySource(Supplier<Map<String, double[]>> source) {
+        this.concurrencySource = source == null ? Map::of : source;
+    }
+
+    private void concurrencyGauges(StringBuilder out) {
+        Map<String, double[]> gauges = new TreeMap<>(concurrencySource.get());
+        if (gauges.isEmpty()) {
+            return;
+        }
+        out.append("# HELP mesh_provider_inflight Calls to the provider in flight right now.\n");
+        out.append("# TYPE mesh_provider_inflight gauge\n");
+        gauges.forEach((provider, g) -> line(out, "mesh_provider_inflight", labels("provider", provider), g[1]));
+        if (gauges.values().stream().anyMatch(g -> g[0] >= 0)) {
+            out.append("# HELP mesh_provider_concurrency_limit Adaptive concurrency limit of the provider "
+                    + "(calls beyond it are shed).\n");
+            out.append("# TYPE mesh_provider_concurrency_limit gauge\n");
+            gauges.forEach((provider, g) -> {
+                if (g[0] >= 0) {
+                    line(out, "mesh_provider_concurrency_limit", labels("provider", provider), g[0]);
+                }
+            });
+        }
     }
 
     public static String escapeLabel(String value) {

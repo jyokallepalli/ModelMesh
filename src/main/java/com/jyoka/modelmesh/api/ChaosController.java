@@ -57,6 +57,21 @@ public class ChaosController {
         return Map.of("provider", name, "cutAfter", mock.cutStreamAfter(), "chunkDelayMs", mock.chunkDelayMs());
     }
 
+    /**
+     * Gives a mock provider a limited capacity: capacity=10 means 10 concurrent calls run at full speed and
+     * more than that slow everything down proportionally (0 = unlimited). Used to demonstrate overload and
+     * adaptive concurrency limits.
+     */
+    @PostMapping("/providers/{name}/capacity")
+    public Map<String, Object> capacity(@PathVariable("name") String name, @RequestParam("value") int value) {
+        if (value < 0) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "value must be >= 0");
+        }
+        MockProvider mock = mock(name);
+        mock.setCapacity(value);
+        return Map.of("provider", name, "capacity", mock.capacity());
+    }
+
     private MockProvider mock(String name) {
         return router.providers().stream()
                 .filter(p -> p.name().equals(name) && p instanceof MockProvider)

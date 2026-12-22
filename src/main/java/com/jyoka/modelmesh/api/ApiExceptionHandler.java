@@ -2,6 +2,7 @@ package com.jyoka.modelmesh.api;
 
 import com.jyoka.modelmesh.provider.CircuitOpenException;
 import com.jyoka.modelmesh.provider.DeadlineExceededException;
+import com.jyoka.modelmesh.provider.ProviderBusyException;
 import com.jyoka.modelmesh.provider.ProviderException;
 import com.jyoka.modelmesh.provider.ProviderTimeoutException;
 import com.jyoka.modelmesh.ratelimit.RateLimitExceededException;
@@ -48,6 +49,12 @@ public class ApiExceptionHandler {
         return ResponseEntity.status(HttpStatus.GATEWAY_TIMEOUT).body(error("gateway_timeout", e.getMessage()));
     }
 
+    @ExceptionHandler(ProviderBusyException.class)
+    public ResponseEntity<Map<String, Object>> overloaded(ProviderBusyException e) {
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).header("Retry-After", "1")
+                .body(error("overloaded", e.getMessage()));
+    }
+
     @ExceptionHandler(CircuitOpenException.class)
     public ResponseEntity<Map<String, Object>> circuitOpen(CircuitOpenException e) {
         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(error("unavailable", e.getMessage()));
@@ -82,6 +89,9 @@ public class ApiExceptionHandler {
         }
         if (e instanceof ProviderTimeoutException) {
             return new Rendered(504, "gateway_timeout", e.getMessage(), 0);
+        }
+        if (e instanceof ProviderBusyException) {
+            return new Rendered(503, "overloaded", e.getMessage(), 1);
         }
         if (e instanceof CircuitOpenException) {
             return new Rendered(503, "unavailable", e.getMessage(), 0);
