@@ -3,6 +3,7 @@ package com.jyoka.modelmesh.resilience;
 import com.jyoka.modelmesh.api.ChatRequest;
 import com.jyoka.modelmesh.provider.CircuitOpenException;
 import com.jyoka.modelmesh.provider.Completion;
+import com.jyoka.modelmesh.provider.DeadlineExceededException;
 import com.jyoka.modelmesh.provider.Provider;
 import com.jyoka.modelmesh.provider.ProviderException;
 import com.jyoka.modelmesh.provider.ProviderTimeoutException;
@@ -48,24 +49,37 @@ public class ResilientCaller implements AutoCloseable {
     }
 
     public CallResult call(Provider provider, ChatRequest request, CircuitBreaker breaker) {
+        return call(provider, request, breaker, Deadline.NONE);
+    }
+
+    /**
+     * As above, within a deadline for the whole request: no attempt may run past it, backoff never
+     * sleeps past it, and when it is reached the call ends with DeadlineExceededException. That does
+     * not count as a provider failure for the circuit breaker: the client's time ran out, the
+     * provider may be fine.
+     */
+    public CallResult call(Provider provider, ChatRequest request, CircuitBreaker breaker, Deadline deadline) {
         ProviderException last = null;
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            deadline.check("while calling " + provider.name());
             if (breaker != null && !breaker.allowRequest()) {
                 throw new CircuitOpenException(provider.name() + " circuit is open");
             }
             try {
-                Completion completion = callOnce(provider, request);
+                Completion completion = callOnce(provider, request, deadline);
                 if (breaker != null) {
                     breaker.recordSuccess();
                 }
                 return new CallResult(completion.text(), attempt, completion);
+            } catch (DeadlineExceededException e) {
+                throw e;
             } catch (ProviderException e) {
                 if (breaker != null) {
                     breaker.recordFailure();
                 }
                 last = e;
                 if (attempt < maxAttempts) {
-                    backoff(attempt);
+                    backoff(attempt, deadline);
                 }
             }
         }
@@ -82,12 +96,17 @@ public class ResilientCaller implements AutoCloseable {
         return timeoutMs;
     }
 
-    private Completion callOnce(Provider provider, ChatRequest request) {
+    private Completion callOnce(Provider provider, ChatRequest request, Deadline deadline) {
+        long limitMs = Math.min(timeoutMs, deadline.remainingMs());
+        boolean cutByDeadline = limitMs < timeoutMs;
         Future<Completion> future = executor.submit(() -> provider.complete(request));
         try {
-            return future.get(timeoutMs, TimeUnit.MILLISECONDS);
+            return future.get(limitMs, TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
             future.cancel(true);
+            if (cutByDeadline) {
+                throw deadline.exceeded("while waiting for " + provider.name());
+            }
             throw new ProviderTimeoutException(
                     provider.name() + " timed out after " + timeoutMs + " ms");
         } catch (ExecutionException e) {
@@ -102,10 +121,11 @@ public class ResilientCaller implements AutoCloseable {
         }
     }
 
-    private void backoff(int attempt) {
+    private void backoff(int attempt, Deadline deadline) {
         long cap = Math.min(maxBackoffMs, initialBackoffMs << Math.min(attempt - 1, 20));
         long half = cap / 2;
         long delay = half + (half > 0 ? ThreadLocalRandom.current().nextLong(half + 1) : 0);
+        delay = Math.min(delay, deadline.remainingMs());
         try {
             Thread.sleep(delay);
         } catch (InterruptedException e) {

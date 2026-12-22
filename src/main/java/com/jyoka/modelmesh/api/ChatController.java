@@ -2,6 +2,7 @@ package com.jyoka.modelmesh.api;
 
 import com.jyoka.modelmesh.gateway.ChatService;
 import com.jyoka.modelmesh.provider.StreamInterruptedException;
+import com.jyoka.modelmesh.routing.RouteOptions;
 import com.jyoka.modelmesh.security.Caller;
 import com.jyoka.modelmesh.util.MiniJson;
 import jakarta.servlet.http.HttpServletResponse;
@@ -27,21 +28,34 @@ public class ChatController {
     /**
      * Optional headers:
      * X-Route-By: "cost" or "latency" overrides the default routing strategy.
+     * X-Require: capabilities the provider must have, comma separated (for example reasoning,long-context).
+     * X-Max-Cost-Usd: the most this request may cost, estimated before the call (for example 0.002).
+     * X-Timeout-Ms: the longest the whole request may take, retries and failover included.
      * Cache-Control: no-cache skips the cache lookup and fetches a fresh answer.
      */
     @PostMapping("/chat")
     public ChatResponse chat(@Valid @RequestBody ChatRequest request,
                              @RequestHeader(value = "X-Route-By", required = false) String routeBy,
                              @RequestHeader(value = "Cache-Control", required = false) String cacheControl,
+                             @RequestHeader(value = "X-Require", required = false) String require,
+                             @RequestHeader(value = "X-Max-Cost-Usd", required = false) String maxCostUsd,
+                             @RequestHeader(value = "X-Timeout-Ms", required = false) String timeoutMs,
                              @RequestAttribute(name = Caller.ATTRIBUTE, required = false) Caller caller) {
         boolean bypassCache = cacheControl != null
                 && cacheControl.toLowerCase(Locale.ROOT).contains("no-cache");
         long start = System.nanoTime();
         String tenant = caller == null ? null : caller.tenant();
-        ChatService.ChatResult result = service.handle(request, routeBy, bypassCache, tenant);
+        RouteOptions options = RouteOptions.fromHeaders(routeBy, require, maxCostUsd, timeoutMs, tenant);
+        ChatService.ChatResult result = service.ask(request, options, bypassCache);
         long ms = (System.nanoTime() - start) / 1_000_000;
         return new ChatResponse(result.text(), result.provider(), ms, result.attempts(),
-                result.failovers(), result.cache(), result.model(), result.usage(), result.finishReason());
+                result.failovers(), result.cache(), result.model(), result.usage(), result.finishReason(),
+                result.costUsd());
+    }
+
+    /** Without the capability, budget and deadline headers. */
+    public ChatResponse chat(ChatRequest request, String routeBy, String cacheControl, Caller caller) {
+        return chat(request, routeBy, cacheControl, null, null, null, caller);
     }
 
     /**
@@ -55,6 +69,9 @@ public class ChatController {
     public void stream(@Valid @RequestBody ChatRequest request,
                        @RequestHeader(value = "X-Route-By", required = false) String routeBy,
                        @RequestHeader(value = "Cache-Control", required = false) String cacheControl,
+                       @RequestHeader(value = "X-Require", required = false) String require,
+                       @RequestHeader(value = "X-Max-Cost-Usd", required = false) String maxCostUsd,
+                       @RequestHeader(value = "X-Timeout-Ms", required = false) String timeoutMs,
                        @RequestAttribute(name = Caller.ATTRIBUTE, required = false) Caller caller,
                        HttpServletResponse response) throws IOException {
         boolean bypassCache = cacheControl != null
@@ -63,7 +80,8 @@ public class ChatController {
         SseWriter sse = new SseWriter(response, System.nanoTime());
         ChatService.ChatResult result;
         try {
-            result = service.stream(request, routeBy, bypassCache, tenant, sse);
+            RouteOptions options = RouteOptions.fromHeaders(routeBy, require, maxCostUsd, timeoutMs, tenant);
+            result = service.askStreaming(request, options, bypassCache, sse);
         } catch (RuntimeException e) {
             ApiExceptionHandler.Rendered rendered = ApiExceptionHandler.describe(e);
             if (sse.started()) {
@@ -79,6 +97,12 @@ public class ChatController {
             return;
         }
         sse.done(result);
+    }
+
+    /** Without the capability, budget and deadline headers. */
+    public void stream(ChatRequest request, String routeBy, String cacheControl, Caller caller,
+                       HttpServletResponse response) throws IOException {
+        stream(request, routeBy, cacheControl, null, null, null, caller, response);
     }
 
     private static void writeJsonError(HttpServletResponse response, ApiExceptionHandler.Rendered rendered)

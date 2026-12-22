@@ -1,9 +1,12 @@
 package com.jyoka.modelmesh.api;
 
 import com.jyoka.modelmesh.provider.CircuitOpenException;
+import com.jyoka.modelmesh.provider.DeadlineExceededException;
 import com.jyoka.modelmesh.provider.ProviderException;
 import com.jyoka.modelmesh.provider.ProviderTimeoutException;
 import com.jyoka.modelmesh.ratelimit.RateLimitExceededException;
+import com.jyoka.modelmesh.routing.InvalidRequestException;
+import com.jyoka.modelmesh.routing.NoCapableProviderException;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.springframework.http.HttpStatus;
@@ -23,6 +26,21 @@ public class ApiExceptionHandler {
         return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
                 .header("Retry-After", String.valueOf(seconds))
                 .body(body);
+    }
+
+    @ExceptionHandler(DeadlineExceededException.class)
+    public ResponseEntity<Map<String, Object>> deadline(DeadlineExceededException e) {
+        return ResponseEntity.status(HttpStatus.GATEWAY_TIMEOUT).body(error("deadline_exceeded", e.getMessage()));
+    }
+
+    @ExceptionHandler(NoCapableProviderException.class)
+    public ResponseEntity<Map<String, Object>> noCapableProvider(NoCapableProviderException e) {
+        return ResponseEntity.status(422).body(error("no_capable_provider", e.getMessage()));
+    }
+
+    @ExceptionHandler(InvalidRequestException.class)
+    public ResponseEntity<Map<String, Object>> invalid(InvalidRequestException e) {
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(error("invalid_request", e.getMessage()));
     }
 
     @ExceptionHandler(ProviderTimeoutException.class)
@@ -52,6 +70,15 @@ public class ApiExceptionHandler {
     public static Rendered describe(RuntimeException e) {
         if (e instanceof RateLimitExceededException r) {
             return new Rendered(429, "rate_limited", e.getMessage(), Math.max(1, (r.retryAfterMs() + 999) / 1000));
+        }
+        if (e instanceof DeadlineExceededException) {
+            return new Rendered(504, "deadline_exceeded", e.getMessage(), 0);
+        }
+        if (e instanceof NoCapableProviderException) {
+            return new Rendered(422, "no_capable_provider", e.getMessage(), 0);
+        }
+        if (e instanceof InvalidRequestException) {
+            return new Rendered(400, "invalid_request", e.getMessage(), 0);
         }
         if (e instanceof ProviderTimeoutException) {
             return new Rendered(504, "gateway_timeout", e.getMessage(), 0);

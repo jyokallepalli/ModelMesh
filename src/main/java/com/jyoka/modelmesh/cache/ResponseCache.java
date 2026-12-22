@@ -77,6 +77,19 @@ public class ResponseCache {
         return sha256Hex(tenant) + "." + sha256Hex(prompt.strip());
     }
 
+    /**
+     * The key for a request that also requires capabilities. With none it is exactly the key above;
+     * with some, a third part is added (the sorted requirements, hashed), so an answer written by a
+     * provider without a required capability can never be served to a request that needs it.
+     */
+    public static String keyFor(String tenant, String prompt, java.util.Set<String> requires) {
+        String base = keyFor(tenant, prompt);
+        if (requires == null || requires.isEmpty()) {
+            return base;
+        }
+        return base + "." + sha256Hex(String.join(",", new java.util.TreeSet<>(requires)));
+    }
+
     private static String sha256Hex(String text) {
         try {
             MessageDigest sha = MessageDigest.getInstance("SHA-256");

@@ -46,6 +46,7 @@ public class Metrics {
     private final ConcurrentHashMap<String, LongAdder> tenantRequests = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, LongAdder> tenantInputTokens = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, LongAdder> tenantOutputTokens = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, LongAdder> tenantCostMicroUsd = new ConcurrentHashMap<>();
 
     // ---- recording ----
 
@@ -86,6 +87,20 @@ public class Metrics {
         tenantOutputTokens.computeIfAbsent(tenant, k -> new LongAdder()).add(Math.max(0, output));
     }
 
+    /** What a tenant's answers cost, in US dollars (usage times the answering provider's configured prices). */
+    public void tenantCost(String tenant, double usd) {
+        if (usd > 0) {
+            tenantCostMicroUsd.computeIfAbsent(tenant, k -> new LongAdder()).add(Math.round(usd * 1_000_000));
+        }
+    }
+
+    /** tenant -> dollars spent, to the millionth of a dollar. */
+    public Map<String, Double> costByTenant() {
+        Map<String, Double> out = new TreeMap<>();
+        tenantCostMicroUsd.forEach((tenant, micros) -> out.put(tenant, micros.sum() / 1_000_000.0));
+        return out;
+    }
+
     /** tenant -> {inputTokens, outputTokens}. */
     public Map<String, Map<String, Long>> tokensByTenant() {
         Map<String, Map<String, Long>> out = new TreeMap<>();
@@ -115,6 +130,7 @@ public class Metrics {
         tenantRequests.clear();
         tenantInputTokens.clear();
         tenantOutputTokens.clear();
+        tenantCostMicroUsd.clear();
         requests.clear();
         providerCalls.clear();
         providerLatency.clear();
@@ -279,6 +295,14 @@ public class Metrics {
             });
         }
 
+        if (!tenantCostMicroUsd.isEmpty()) {
+            out.append("# HELP mesh_tenant_cost_usd_total Cost of answers per tenant in US dollars (usage times the "
+                    + "answering provider's configured prices; cache hits cost nothing).\n");
+            out.append("# TYPE mesh_tenant_cost_usd_total counter\n");
+            new TreeMap<>(tenantCostMicroUsd).forEach((tenant, micros) ->
+                    line(out, "mesh_tenant_cost_usd_total", labels("tenant", tenant), micros.sum() / 1_000_000.0));
+        }
+
         if (!inputTokens.isEmpty()) {
             out.append("# HELP mesh_tokens_total Tokens used, as reported by the provider.\n");
             out.append("# TYPE mesh_tokens_total counter\n");
@@ -299,7 +323,7 @@ public class Metrics {
         histogramSeries(out, "mesh_request_duration_seconds", "", requestLatency);
 
         out.append("# HELP mesh_provider_calls_total Calls per provider by result "
-                + "(success, failure, circuit_open).\n");
+                + "(success, failure, circuit_open, busy, deadline).\n");
         out.append("# TYPE mesh_provider_calls_total counter\n");
         providerCalls.entrySet().stream()
                 .sorted(Comparator.comparing((Map.Entry<CallKey, LongAdder> e) -> e.getKey().provider())

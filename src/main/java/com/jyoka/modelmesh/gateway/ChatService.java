@@ -5,12 +5,16 @@ import com.jyoka.modelmesh.cache.ResponseCache;
 import com.jyoka.modelmesh.metrics.Metrics;
 import com.jyoka.modelmesh.provider.CircuitOpenException;
 import com.jyoka.modelmesh.provider.Completion;
+import com.jyoka.modelmesh.provider.DeadlineExceededException;
 import com.jyoka.modelmesh.provider.ProviderException;
 import com.jyoka.modelmesh.provider.ProviderTimeoutException;
 import com.jyoka.modelmesh.provider.StreamInterruptedException;
 import com.jyoka.modelmesh.provider.Usage;
 import com.jyoka.modelmesh.ratelimit.RateLimitExceededException;
 import com.jyoka.modelmesh.ratelimit.RateLimiter;
+import com.jyoka.modelmesh.routing.InvalidRequestException;
+import com.jyoka.modelmesh.routing.NoCapableProviderException;
+import com.jyoka.modelmesh.routing.RouteOptions;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -40,11 +44,17 @@ public class ChatService {
      * cache is one of: hit, miss, coalesced, bypass.
      * usage is what this request itself cost in tokens: zero for a hit or a coalesced request
      * (no provider call of its own), estimated for providers that do not report tokens.
+     * costUsd is that usage at the answering provider's configured prices (0 when no prices are set).
      */
     public record ChatResult(String text, String provider, int attempts, int failovers, String cache,
-                             String model, Usage usage, String finishReason) {
+                             String model, Usage usage, String finishReason, double costUsd) {
+        public ChatResult(String text, String provider, int attempts, int failovers, String cache,
+                          String model, Usage usage, String finishReason) {
+            this(text, provider, attempts, failovers, cache, model, usage, finishReason, 0.0);
+        }
+
         public ChatResult(String text, String provider, int attempts, int failovers, String cache) {
-            this(text, provider, attempts, failovers, cache, provider, Usage.NONE, "stop");
+            this(text, provider, attempts, failovers, cache, provider, Usage.NONE, "stop", 0.0);
         }
     }
 
@@ -78,15 +88,24 @@ public class ChatService {
      * is ignored (it is chosen by the caller, so it cannot be trusted to name a limit).
      */
     public ChatResult handle(ChatRequest request, String routeBy, boolean bypassCache, String tenant) {
+        return ask(request, RouteOptions.of(routeBy).withTenant(tenant), bypassCache);
+    }
+
+    /**
+     * The same, with everything the request asks of the router: strategy, required capabilities,
+     * a cost budget, a deadline and the tenant (see {@link RouteOptions}).
+     */
+    public ChatResult ask(ChatRequest request, RouteOptions options, boolean bypassCache) {
         long start = System.nanoTime();
+        String tenant = options.tenant();
         if (tenant != null) {
             metrics.tenantRequest(tenant);
         }
         try {
-            ChatResult result = process(request, routeBy, bypassCache, tenant);
+            ChatResult result = process(request, options, bypassCache);
             metrics.requestSucceeded(result.cache(), result.provider(), result.attempts(),
                     result.failovers(), (System.nanoTime() - start) / 1_000_000);
-            recordTenantTokens(tenant, result);
+            recordTenantUsage(tenant, result);
             return result;
         } catch (RuntimeException e) {
             metrics.requestFailed(outcomeOf(e));
@@ -103,15 +122,22 @@ public class ChatService {
      */
     public ChatResult stream(ChatRequest request, String routeBy, boolean bypassCache, String tenant,
                              StreamSink sink) {
+        return askStreaming(request, RouteOptions.of(routeBy).withTenant(tenant), bypassCache, sink);
+    }
+
+    /** Streaming with the full set of routing options, as {@link #ask} is for plain answers. */
+    public ChatResult askStreaming(ChatRequest request, RouteOptions options, boolean bypassCache,
+                                   StreamSink sink) {
         long start = System.nanoTime();
+        String tenant = options.tenant();
         if (tenant != null) {
             metrics.tenantRequest(tenant);
         }
         try {
-            ChatResult result = processStream(request, routeBy, bypassCache, tenant, sink);
+            ChatResult result = processStream(request, options, bypassCache, sink);
             metrics.requestSucceeded(result.cache(), result.provider(), result.attempts(),
                     result.failovers(), (System.nanoTime() - start) / 1_000_000);
-            recordTenantTokens(tenant, result);
+            recordTenantUsage(tenant, result);
             return result;
         } catch (RuntimeException e) {
             metrics.requestFailed(outcomeOf(e));
@@ -119,10 +145,11 @@ public class ChatService {
         }
     }
 
-    private ChatResult processStream(ChatRequest request, String routeBy, boolean bypassCache, String tenant,
+    private ChatResult processStream(ChatRequest request, RouteOptions options, boolean bypassCache,
                                      StreamSink sink) {
+        String tenant = options.tenant();
         rateLimiter.check(tenant != null ? "tenant:" + tenant : request.clientId());
-        String key = ResponseCache.keyFor(tenant, request.prompt());
+        String key = ResponseCache.keyFor(tenant, request.prompt(), options.requires());
 
         if (!bypassCache) {
             Optional<GatewayResult> cached = cache.get(key);
@@ -133,23 +160,28 @@ public class ChatService {
                 return hit;
             }
         }
-        GatewayResult fresh = gateway.stream(request, routeBy, sink);
+        GatewayResult fresh = gateway.routeStream(request, options, sink);
         cache.put(key, fresh);
         return from(fresh, bypassCache ? "bypass" : "miss");
     }
 
-    private void recordTenantTokens(String tenant, ChatResult result) {
+    private void recordTenantUsage(String tenant, ChatResult result) {
         if (tenant != null && result.usage() != null && result.usage().totalTokens() > 0) {
             metrics.tenantTokens(tenant, result.usage().inputTokens(), result.usage().outputTokens());
         }
+        if (tenant != null && result.costUsd() > 0) {
+            metrics.tenantCost(tenant, result.costUsd());
+        }
     }
 
-    private ChatResult process(ChatRequest request, String routeBy, boolean bypassCache, String tenant) {
+    private ChatResult process(ChatRequest request, RouteOptions options, boolean bypassCache) {
+        String tenant = options.tenant();
         rateLimiter.check(tenant != null ? "tenant:" + tenant : request.clientId());
-        String key = ResponseCache.keyFor(tenant, request.prompt());
+        // An answer is only reused for a request that asks for the same capabilities.
+        String key = ResponseCache.keyFor(tenant, request.prompt(), options.requires());
 
         if (bypassCache) {
-            GatewayResult fresh = gateway.handle(request, routeBy);
+            GatewayResult fresh = gateway.route(request, options);
             cache.put(key, fresh);
             return from(fresh, "bypass");
         }
@@ -171,7 +203,7 @@ public class ChatService {
                 mine.complete(cached.get());
                 return hit(cached.get());
             }
-            GatewayResult result = gateway.handle(request, routeBy);
+            GatewayResult result = gateway.route(request, options);
             cache.put(key, result);
             mine.complete(result);
             return from(result, "miss");
@@ -204,8 +236,17 @@ public class ChatService {
         if (e instanceof StreamInterruptedException) {
             return "stream_interrupted";
         }
+        if (e instanceof DeadlineExceededException) {
+            return "deadline_exceeded";
+        }
         if (e instanceof ProviderTimeoutException) {
             return "timeout";
+        }
+        if (e instanceof NoCapableProviderException) {
+            return "no_capable_provider";
+        }
+        if (e instanceof InvalidRequestException) {
+            return "invalid_request";
         }
         if (e instanceof CircuitOpenException) {
             return "circuit_open";
@@ -220,12 +261,13 @@ public class ChatService {
      * A fresh answer costs its tokens. A coalesced request shared another request's answer
      * and made no provider call of its own, so it costs nothing.
      */
-    private static ChatResult from(GatewayResult result, String cacheStatus) {
+    private ChatResult from(GatewayResult result, String cacheStatus) {
         Completion c = result.completion();
         boolean shared = "coalesced".equals(cacheStatus);
         Usage usage = (c == null || shared) ? Usage.NONE : c.usage();
         return new ChatResult(result.text(), result.provider(), result.attempts(), result.failovers(), cacheStatus,
-                c == null ? result.provider() : c.model(), usage, c == null ? "stop" : c.finishReason());
+                c == null ? result.provider() : c.model(), usage, c == null ? "stop" : c.finishReason(),
+                gateway.costUsd(result.provider(), usage));
     }
 
     /** A cache hit made no provider call, so attempts, failovers and tokens are 0. */

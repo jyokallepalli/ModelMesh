@@ -65,6 +65,17 @@ public class MockProvider implements Provider {
         return slowMs;
     }
 
+    private volatile ProviderProfile profile = ProviderProfile.DEFAULT;
+
+    @Override
+    public ProviderProfile profile() {
+        return profile;
+    }
+
+    public void setProfile(ProviderProfile profile) {
+        this.profile = profile;
+    }
+
     @Override
     public String model() {
         return "mock";

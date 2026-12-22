@@ -14,6 +14,11 @@ public interface Provider {
         return 1.0;
     }
 
+    /** Capabilities, limits, prices and operator rules used for routing. */
+    default ProviderProfile profile() {
+        return ProviderProfile.DEFAULT;
+    }
+
     /** The model behind this provider, shown in responses. */
     default String model() {
         return name();

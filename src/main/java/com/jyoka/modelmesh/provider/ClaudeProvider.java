@@ -61,6 +61,19 @@ public class ClaudeProvider implements Provider {
         this.cost = cost;
         this.metrics = metrics;
         this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+        this.profile = new ProviderProfile(java.util.Set.of("chat"), 0, inputUsdPerMTok, outputUsdPerMTok, 0,
+                java.util.Set.of(), 0);
+    }
+
+    private volatile ProviderProfile profile = ProviderProfile.DEFAULT;
+
+    @Override
+    public ProviderProfile profile() {
+        return profile;
+    }
+
+    public void setProfile(ProviderProfile profile) {
+        this.profile = profile;
     }
 
     @Override

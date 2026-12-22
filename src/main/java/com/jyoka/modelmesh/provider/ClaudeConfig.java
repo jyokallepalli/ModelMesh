@@ -5,6 +5,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 
 /**
  * Adds a real Claude provider next to the mock ones when
@@ -16,7 +17,7 @@ import org.springframework.context.annotation.Configuration;
 public class ClaudeConfig {
 
     @Bean
-    public Provider claude(Metrics metrics,
+    public Provider claude(Metrics metrics, Environment env,
                            @Value("${ANTHROPIC_API_KEY:}") String apiKey,
                            @Value("${mesh.providers.claude.name:claude}") String name,
                            @Value("${mesh.providers.claude.base-url:https://api.anthropic.com}") String baseUrl,
@@ -29,7 +30,12 @@ public class ClaudeConfig {
             throw new IllegalStateException(
                     "mesh.providers.claude.enabled=true but the ANTHROPIC_API_KEY environment variable is not set");
         }
-        return new ClaudeProvider(name, baseUrl, apiKey, model, maxTokens,
+        ClaudeProvider provider = new ClaudeProvider(name, baseUrl, apiKey, model, maxTokens,
                 inputUsdPerMTok, outputUsdPerMTok, cost, metrics);
+        // Policy settings (capabilities, limits, priority, tenants, concurrency) live under mesh.providers.claude.
+        // The prices are the same ones used for the cost figures.
+        provider.setProfile(ProvidersConfig.profile(env, "mesh.providers.claude.", "chat,reasoning,long-context",
+                200_000, inputUsdPerMTok, outputUsdPerMTok));
+        return provider;
     }
 }

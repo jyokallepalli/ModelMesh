@@ -3,20 +3,26 @@ package com.jyoka.modelmesh.gateway;
 import com.jyoka.modelmesh.api.ChatRequest;
 import com.jyoka.modelmesh.metrics.Metrics;
 import com.jyoka.modelmesh.provider.CircuitOpenException;
+import com.jyoka.modelmesh.provider.DeadlineExceededException;
 import com.jyoka.modelmesh.provider.Completion;
 import com.jyoka.modelmesh.provider.Provider;
+import com.jyoka.modelmesh.provider.ProviderBusyException;
 import com.jyoka.modelmesh.provider.ProviderException;
 import com.jyoka.modelmesh.provider.ProviderTimeoutException;
 import com.jyoka.modelmesh.provider.StreamInterruptedException;
+import com.jyoka.modelmesh.provider.Usage;
 import com.jyoka.modelmesh.resilience.CircuitBreaker;
 import com.jyoka.modelmesh.resilience.CallResult;
 import com.jyoka.modelmesh.resilience.CircuitBreakers;
+import com.jyoka.modelmesh.resilience.Deadline;
 import com.jyoka.modelmesh.resilience.ResilientCaller;
+import com.jyoka.modelmesh.routing.RouteOptions;
 import com.jyoka.modelmesh.routing.Router;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
@@ -46,8 +52,13 @@ import org.springframework.stereotype.Component;
  * breakers and latency averages stay accurate.
  *
  * Every provider tried is counted in the metrics as success, failure (retries
- * used up) or circuit_open (rejected by the breaker, including when the circuit
- * opened during the call).
+ * used up), circuit_open (rejected by the breaker, including when the circuit
+ * opened during the call), busy (the provider is at its concurrency limit) or
+ * deadline (the client's time ran out during the call).
+ *
+ * A request can carry a deadline for the whole thing, retries and failover included. Each attempt
+ * gets at most the time that is left, and when it is gone the request fails with a 504 at once
+ * instead of trying the next provider. A deadline never counts against a circuit breaker.
  */
 @Component
 public class Gateway implements AutoCloseable {
@@ -56,7 +67,10 @@ public class Gateway implements AutoCloseable {
     private final CircuitBreakers breakers;
     private final Metrics metrics;
     private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+    private final ConcurrentHashMap<String, AtomicInteger> inFlight = new ConcurrentHashMap<>();
     private volatile long hedgeDelayMs;
+    private final long defaultDeadlineMs;
+    private final long maxDeadlineMs;
 
     public Gateway(Router router, ResilientCaller caller, CircuitBreakers breakers) {
         this(router, caller, breakers, new Metrics(), 0);
@@ -66,14 +80,66 @@ public class Gateway implements AutoCloseable {
         this(router, caller, breakers, metrics, 0);
     }
 
+    public Gateway(Router router, ResilientCaller caller, CircuitBreakers breakers, Metrics metrics,
+                   long hedgeDelayMs) {
+        this(router, caller, breakers, metrics, hedgeDelayMs, 0, 0);
+    }
+
+    /**
+     * defaultDeadlineMs is the time limit for a request that does not ask for one (0 = none);
+     * maxDeadlineMs is the longest limit anyone may ask for or get (0 = no ceiling).
+     */
     @Autowired
     public Gateway(Router router, ResilientCaller caller, CircuitBreakers breakers, Metrics metrics,
-                   @Value("${mesh.hedge.delay-ms:0}") long hedgeDelayMs) {
+                   @Value("${mesh.hedge.delay-ms:0}") long hedgeDelayMs,
+                   @Value("${mesh.deadline.default-ms:0}") long defaultDeadlineMs,
+                   @Value("${mesh.deadline.max-ms:0}") long maxDeadlineMs) {
         this.router = router;
         this.caller = caller;
         this.breakers = breakers;
         this.metrics = metrics;
         this.hedgeDelayMs = Math.max(0, hedgeDelayMs);
+        this.defaultDeadlineMs = Math.max(0, defaultDeadlineMs);
+        this.maxDeadlineMs = Math.max(0, maxDeadlineMs);
+    }
+
+    /** How many calls to this provider are in flight right now. */
+    public int inFlight(String provider) {
+        AtomicInteger n = inFlight.get(provider);
+        return n == null ? 0 : n.get();
+    }
+
+    /** What a request cost, at the prices of the provider that answered. */
+    public double costUsd(String provider, Usage usage) {
+        Provider p = router.provider(provider);
+        return p == null ? 0.0 : p.profile().costUsd(usage);
+    }
+
+    /** The time limit for a request: what it asked for, else the default, never above the ceiling. */
+    Deadline deadlineFor(RouteOptions options) {
+        long ms = options.timeoutMs() != null ? options.timeoutMs() : defaultDeadlineMs;
+        if (maxDeadlineMs > 0 && (ms <= 0 || ms > maxDeadlineMs)) {
+            ms = maxDeadlineMs;
+        }
+        return ms > 0 ? Deadline.after(ms) : Deadline.NONE;
+    }
+
+    /** Takes a slot for a call to this provider, or says it is full (only if the provider has a limit). */
+    private boolean acquire(Provider provider) {
+        AtomicInteger n = inFlight.computeIfAbsent(provider.name(), k -> new AtomicInteger());
+        int max = provider.profile().maxConcurrent();
+        if (max > 0 && n.incrementAndGet() > max) {
+            n.decrementAndGet();
+            return false;
+        }
+        if (max <= 0) {
+            n.incrementAndGet();
+        }
+        return true;
+    }
+
+    private void release(Provider provider) {
+        inFlight.get(provider.name()).decrementAndGet();
     }
 
     public long hedgeDelayMs() {
@@ -86,13 +152,23 @@ public class Gateway implements AutoCloseable {
     }
 
     public GatewayResult handle(ChatRequest request, String routeBy) {
-        List<Provider> candidates = router.candidates(routeBy);
+        return route(request, RouteOptions.of(routeBy));
+    }
+
+    /**
+     * The full routing: capability and policy filtering, then the strategy, then failover, all
+     * within the request's deadline.
+     */
+    public GatewayResult route(ChatRequest request, RouteOptions options) {
+        Deadline deadline = deadlineFor(options);
+        List<Provider> candidates = router.candidates(options, Usage.estimateTokens(request.prompt()));
         Failures failures = new Failures();
         int next = 0;
 
         long hedgeMs = hedgeDelayMs;
         if (hedgeMs > 0 && candidates.size() > 1) {
-            GatewayResult hedged = hedgedPair(candidates.get(0), candidates.get(1), request, hedgeMs, failures);
+            GatewayResult hedged = hedgedPair(candidates.get(0), candidates.get(1), request, hedgeMs, failures,
+                    deadline);
             if (hedged != null) {
                 return hedged;
             }
@@ -100,8 +176,11 @@ public class Gateway implements AutoCloseable {
         }
 
         for (int i = next; i < candidates.size(); i++) {
+            deadline.check("before trying " + candidates.get(i).name());
             try {
-                return callProvider(candidates.get(i), request, i);
+                return callProvider(candidates.get(i), request, i, deadline);
+            } catch (DeadlineExceededException e) {
+                throw e;
             } catch (ProviderException e) {
                 failures.add(e);
             }
@@ -114,18 +193,24 @@ public class Gateway implements AutoCloseable {
      * Returns null when both failed (the caller carries on with the remaining providers).
      */
     private GatewayResult hedgedPair(Provider first, Provider second, ChatRequest request,
-                                     long hedgeMs, Failures failures) {
+                                     long hedgeMs, Failures failures, Deadline deadline) {
         CompletableFuture<GatewayResult> primary =
-                CompletableFuture.supplyAsync(() -> callProvider(first, request, 0), executor);
+                CompletableFuture.supplyAsync(() -> callProvider(first, request, 0, deadline), executor);
         try {
             return primary.get(hedgeMs, TimeUnit.MILLISECONDS);
         } catch (TimeoutException slow) {
             // fall through: hedge
         } catch (ExecutionException e) {
             // the first provider failed fast: plain failover to the second
+            if (e.getCause() instanceof DeadlineExceededException de) {
+                throw de;
+            }
             failures.add(e.getCause());
             try {
-                return callProvider(second, request, 1);
+                deadline.check("before trying " + second.name());
+                return callProvider(second, request, 1, deadline);
+            } catch (DeadlineExceededException de) {
+                throw de;
             } catch (ProviderException e2) {
                 failures.add(e2);
                 return null;
@@ -137,7 +222,7 @@ public class Gateway implements AutoCloseable {
 
         metrics.hedgeFired();
         CompletableFuture<GatewayResult> hedge =
-                CompletableFuture.supplyAsync(() -> callProvider(second, request, 0), executor);
+                CompletableFuture.supplyAsync(() -> callProvider(second, request, 0, deadline), executor);
 
         CompletableFuture<GatewayResult> winner = new CompletableFuture<>();
         AtomicInteger failed = new AtomicInteger();
@@ -168,21 +253,32 @@ public class Gateway implements AutoCloseable {
         }
     }
 
-    private GatewayResult callProvider(Provider provider, ChatRequest request, int failoversSoFar) {
+    private GatewayResult callProvider(Provider provider, ChatRequest request, int failoversSoFar,
+                                       Deadline deadline) {
+        if (!acquire(provider)) {
+            metrics.providerCall(provider.name(), "busy", 0);
+            throw new ProviderBusyException(provider.name() + " is at its limit of "
+                    + provider.profile().maxConcurrent() + " concurrent calls");
+        }
         long start = System.nanoTime();
         try {
-            CallResult result = caller.call(provider, request, breakers.forProvider(provider.name()));
+            CallResult result = caller.call(provider, request, breakers.forProvider(provider.name()), deadline);
             long ms = (System.nanoTime() - start) / 1_000_000;
             router.recordLatency(provider.name(), ms);
             metrics.providerCall(provider.name(), "success", ms);
             return new GatewayResult(result.text(), provider.name(), result.attempts(), failoversSoFar,
                     result.completion());
+        } catch (DeadlineExceededException e) {
+            metrics.providerCall(provider.name(), "deadline", (System.nanoTime() - start) / 1_000_000);
+            throw e;
         } catch (CircuitOpenException e) {
             metrics.providerCall(provider.name(), "circuit_open", 0);
             throw e;
         } catch (ProviderException e) {
             metrics.providerCall(provider.name(), "failure", (System.nanoTime() - start) / 1_000_000);
             throw e;
+        } finally {
+            release(provider);
         }
     }
 
@@ -198,12 +294,25 @@ public class Gateway implements AutoCloseable {
      * between pieces. The circuit breaker and the metrics see each provider just as for normal calls.
      */
     public GatewayResult stream(ChatRequest request, String routeBy, StreamSink sink) {
-        List<Provider> candidates = router.candidates(routeBy);
+        return routeStream(request, RouteOptions.of(routeBy), sink);
+    }
+
+    /**
+     * Streaming with the same filtering and deadline as {@link #route}. The deadline covers the
+     * whole stream: if it runs out before the first piece the request fails with a 504, and if it
+     * runs out mid-stream the stream is interrupted.
+     */
+    public GatewayResult routeStream(ChatRequest request, RouteOptions options, StreamSink sink) {
+        Deadline deadline = deadlineFor(options);
+        List<Provider> candidates = router.candidates(options, Usage.estimateTokens(request.prompt()));
         Failures failures = new Failures();
         for (int i = 0; i < candidates.size(); i++) {
+            deadline.check("before trying " + candidates.get(i).name());
             try {
-                return streamFrom(candidates.get(i), request, i, sink);
+                return streamFrom(candidates.get(i), request, i, sink, deadline);
             } catch (StreamInterruptedException e) {
+                throw e;
+            } catch (DeadlineExceededException e) {
                 throw e;
             } catch (ProviderException e) {
                 failures.add(e);
@@ -212,12 +321,27 @@ public class Gateway implements AutoCloseable {
         throw failures.toException();
     }
 
-    private GatewayResult streamFrom(Provider provider, ChatRequest request, int failoversSoFar, StreamSink sink) {
+    private GatewayResult streamFrom(Provider provider, ChatRequest request, int failoversSoFar, StreamSink sink,
+                                     Deadline deadline) {
         CircuitBreaker breaker = breakers.forProvider(provider.name());
         if (!breaker.allowRequest()) {
             metrics.providerCall(provider.name(), "circuit_open", 0);
             throw new CircuitOpenException(provider.name() + " circuit is open");
         }
+        if (!acquire(provider)) {
+            metrics.providerCall(provider.name(), "busy", 0);
+            throw new ProviderBusyException(provider.name() + " is at its limit of "
+                    + provider.profile().maxConcurrent() + " concurrent calls");
+        }
+        try {
+            return streamAcquired(provider, request, failoversSoFar, sink, deadline, breaker);
+        } finally {
+            release(provider);
+        }
+    }
+
+    private GatewayResult streamAcquired(Provider provider, ChatRequest request, int failoversSoFar,
+                                         StreamSink sink, Deadline deadline, CircuitBreaker breaker) {
 
         long start = System.nanoTime();
         AtomicBoolean started = new AtomicBoolean();
@@ -247,6 +371,16 @@ public class Gateway implements AutoCloseable {
                     metrics.providerCall(provider.name(), "success", ms);
                     return new GatewayResult(completion.text(), provider.name(), 1, failoversSoFar, completion);
                 } catch (TimeoutException stillRunning) {
+                    if (deadline.expired()) {
+                        cancelled.set(true);
+                        future.cancel(true);
+                        metrics.providerCall(provider.name(), "deadline", (System.nanoTime() - start) / 1_000_000);
+                        DeadlineExceededException late = deadline.exceeded("while streaming from " + provider.name());
+                        if (started.get()) {
+                            throw new StreamInterruptedException(late.getMessage());
+                        }
+                        throw late;
+                    }
                     if (System.nanoTime() - lastActivity.get() > idleLimitNanos) {
                         cancelled.set(true);
                         future.cancel(true);

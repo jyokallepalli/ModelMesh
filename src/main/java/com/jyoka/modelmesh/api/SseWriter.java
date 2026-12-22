@@ -13,7 +13,7 @@ import java.io.PrintWriter;
  *
  *   event: meta    {"provider":..., "model":...}        once, before the first piece
  *   event: delta   {"text":"..."}                        for every piece
- *   event: done    {provider, model, latencyMs, ttftMs, attempts, failovers, cache, finishReason, usage}
+ *   event: done    {provider, model, latencyMs, ttftMs, attempts, failovers, cache, finishReason, usage, costUsd}
  *   event: error   {"error":..., "message":...}          if the stream breaks after it started
  *
  * Nothing is written (not even the status line) until the first piece is ready. That is what
@@ -81,7 +81,8 @@ final class SseWriter implements StreamSink {
                 + ",\"finishReason\":" + MiniJson.quote(result.finishReason())
                 + ",\"usage\":{\"inputTokens\":" + usage.inputTokens()
                 + ",\"outputTokens\":" + usage.outputTokens()
-                + ",\"estimated\":" + usage.estimated() + "}}");
+                + ",\"estimated\":" + usage.estimated() + "}"
+                + ",\"costUsd\":" + result.costUsd() + "}");
         closed = true;
     }
 
