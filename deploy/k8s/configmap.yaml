@@ -14,4 +14,9 @@ data:
   MESH_RATELIMIT_REFILL_PER_SECOND: "10"
   MESH_DEADLINE_DEFAULT_MS: "10000"
   MESH_DEADLINE_MAX_MS: "30000"
+  # background jobs: every pod runs workers on the one Redis queue; a short lease so a killed pod's jobs are taken over in seconds
+  # (keep the lease above your longest request in real use; the default is 60000)
+  MESH_JOBS_ENABLED: "true"
+  MESH_JOBS_LEASE_MS: "10000"
+  MESH_JOBS_RECOVER_INTERVAL_MS: "2000"
   JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=75"

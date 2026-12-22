@@ -5,6 +5,68 @@ several model providers, fails over when one breaks, rate-limits clients, caches
 requests and reports metrics. Everything runs against built-in mock providers, so no API
 key is needed.
 
+## Overview (read this first)
+
+**What it is.** One HTTP API in front of several model providers. It decides which provider answers each request, keeps answering when
+providers fail or slow down, protects itself and the providers from overload, and shows what it did. It runs three instances behind a
+load balancer that share state through Redis. Mock providers are built in, so everything here runs with no API key; a real Claude
+provider is optional (key from an environment variable only).
+
+```
+ client ──► nginx ──► gateway (x3) ───────────────► provider A (mock or Claude)
+                         │  auth, tenant, rate limit      provider B ...
+                         │  budget, cache, idempotency
+                         │  routing, failover, hedging,
+                         │  circuit breakers, adaptive limits
+                         │  canary / shadow ──(background)──► shadow provider
+                         ▼
+                       Redis  ◄── shared: rate limits, cache, idempotency keys,
+                         ▲            job queue, per-tenant spend
+                         │
+        job workers (in every gateway) ── take jobs, call the same pipeline
+ metrics ► Prometheus ► Grafana        traces ► Jaeger (OpenTelemetry, OTLP/HTTP)
+```
+
+**The decisions that matter, and why.**
+
+| Decision | Why |
+|---|---|
+| Failover and circuit breakers per provider, deadlines for the whole request | One slow or dead provider must not become the caller's problem; time spent retrying counts against the caller's deadline. |
+| Adaptive concurrency limit per provider (AIMD on latency) and `503 overloaded` + `Retry-After` | A fixed limit is wrong the moment the provider changes; shedding early keeps latency flat instead of queueing until everything times out. |
+| Redis for shared state, with every Redis failure handled as "carry on without it" | An outage of the counter must not become an outage of the gateway (rate limit, cache, idempotency, budgets all fail open and say so in metrics). |
+| Idempotency keys (replay, 409 while running, 422 on a different request) | Retries after a timeout must never do the work twice; the rules are the ones callers already know from payment APIs. |
+| Jobs on a Redis queue with leases, at-least-once, results kept for a day | A crashed instance must not lose accepted work; the cost (a job can run twice after a crash) is stated, not hidden. |
+| Per-tenant dollar budgets as a soft cap | Exact caps need reserving cost before the call; the soft cap overshoots by at most what was in flight, and is simple and cheap. |
+| Canary by hash of tenant and prompt, shadow in the background on a bounded pool | The same request always gets the same variant (no flapping, no mixed cache), and a slow candidate provider can never slow the real answer. |
+| JSON, API-key checks, the tracing exporter and the Redis client written by hand | To show how they work and keep the dependency list short; the cost is that they are not as complete as the libraries. |
+
+**What has been measured** (each of these was run; the details and the commands are in the sections named):
+
+- 100 requests/s for 40 s through nginx with one instance stopped and started again: 3,999 of 4,000 succeeded; the one failure was a request already inside the stopped instance (Several instances, Kubernetes and failure tests).
+- Overload: 400 requests/s against a mock provider that can do 200/s. Without limits 17% were answered (p99 1,075 ms) and throughput collapsed; with the adaptive limit 43% were answered, steady state about 193 answers/s, the rest refused at once (Adaptive concurrency limits; a mock, so it shows the control loop works, not how a real model API behaves).
+- One request through nginx and a gateway showed up in Jaeger as one trace with three spans, found by the id in the `X-Request-Id` response header (Request ids and tracing).
+- Background jobs: 300 submitted while a gateway container was killed with `docker kill`; all 299 accepted jobs succeeded with their own answers and 3 were taken over by the other instances (Kill test). One submit that reached the dying instance was not accepted inside the tool's retry window; the tool retries longer now and has not been re-run since.
+- Budgets: a tenant with a $0.0005 limit got 6 answers and then `429` on every instance, having spent $0.000508 (the soft cap), while another tenant was unaffected (Per-tenant budgets).
+- More than 590 automated tests, run on every push in CI with a real Redis.
+
+**What has not been run:** Kubernetes beyond schema validation until you do the steps in its section, a real model provider under load, anything beyond one machine.
+
+**What I would do next:** a hard budget cap (reserve cost before the call), a judge model to score shadow answers instead of comparing text, rolling budget windows, Redis Cluster or Sentinel instead of one Redis, and per-tenant weighted fair queueing for jobs.
+
+### A ten-minute demo, in order
+
+Each step is something that was run on a laptop. Windows Command Prompt, from the repo folder.
+
+1. **Start the cluster** (3 gateways, nginx, Redis, Jaeger): `docker compose -f deploy\compose\docker-compose.cluster.yml up --build -d`. The load balancer waits for healthy gateways.
+2. **One request:** `curl -i -X POST http://localhost:8080/v1/chat -H "Content-Type: application/json" -d "{\"prompt\":\"hello\",\"clientId\":\"c1\"}"`. Point at `X-Served-By` (which instance), `X-Request-Id`, and the body (provider, attempts, failovers, cache, cost).
+3. **Failure is invisible:** `curl -X POST "http://localhost:8081/admin/providers/mock-a/failure-rate?value=1.0"`, then repeat the request on port 8081: the answer comes from `mock-b` with `failovers` 1. Open http://localhost:16686, service `modelmesh`: the trace shows `mock-a` failing and `mock-b` answering. Put it back with `value=0.0`.
+4. **Retries are safe:** send a job twice with the same key (see Idempotency keys and background jobs): same job id, second answer has `Idempotent-Replay: true`; a different prompt with that key is `422`.
+5. **Losing an instance loses nothing:** `java loadgen\JobKillTest.java "--kill=docker kill compose-gateway2-1"`. Say what "taken over" means. Start it again with `docker compose -f deploy\compose\docker-compose.cluster.yml start gateway2`.
+6. **Overload is shed, not queued:** the 400 requests/s run in Adaptive concurrency limits.
+7. **Money is capped per tenant:** the budget steps in Per-tenant budgets (needs keys, so it restarts the cluster with `set AUTH_ENABLED=true` first).
+8. **Trying a new provider safely:** canary and shadow steps in Traffic splitting. Say why the shadow cannot hurt the caller.
+9. **Then say what is not done** (the list above). It is more convincing than a claim of completeness.
+
 ## Status
 
 - [x] Stage 1: one endpoint and a mock provider
@@ -27,6 +89,7 @@ key is needed.
 - [x] Phase 6, step 2: request ids and distributed tracing (OTLP to Jaeger)
 - [x] Phase 6, step 3: idempotency keys and background jobs on a Redis queue
 - [x] Phase 6, step 4: per-tenant spend budgets, and a kill test for the job queue
+- [x] Phase 6, step 5: canary and shadow traffic splitting, a Kubernetes run script, and the overview with a demo script
 
 ## Run
 
@@ -619,26 +682,32 @@ Stop everything with `docker compose -f deploy/compose/docker-compose.cluster.ym
 
 ### Kubernetes (Docker Desktop's built-in cluster)
 
-Turn it on in Docker Desktop: Settings, Kubernetes, Enable. Then, from the repo folder:
+**Status: the manifests pass schema validation (kustomize and kubeconform) and have never been started on a cluster by me; the first run is yours.**
+Stop the Compose cluster first (both use port 8080): `docker compose -f deploy\compose\docker-compose.cluster.yml down`.
+Turn Kubernetes on in Docker Desktop (Settings, Kubernetes, Enable; the first start takes a few minutes), check `kubectl get nodes`, then from the repo folder:
 
 ```
-docker build -t modelmesh:phase5 .
+docker build -t modelmesh:local .
 kubectl apply -k deploy/k8s
 kubectl apply -f deploy/k8s/optional/service-loadbalancer.yaml
+kubectl -n modelmesh rollout status deployment/modelmesh
 kubectl -n modelmesh get pods
 ```
 
-Wait until all `modelmesh` pods show `1/1 Running`. The gateways are then on `http://localhost:8080`. What is in `deploy/k8s`:
+Wait until all `modelmesh` pods show `1/1 Running`. The gateways are then on `http://localhost:8080`. If a pod shows `ErrImagePull` or `ImagePullBackOff`,
+Docker Desktop is using the "kind" cluster type, which cannot see your local images: switch Settings, Kubernetes, Cluster type to "kubeadm", or load the image with `kind load docker-image modelmesh:local`. What is in `deploy/k8s`:
 
 - `gateway.yaml`: 3 replicas, rolling updates that never remove a ready pod first (`maxUnavailable: 0`), startup, readiness and liveness probes,
   a 5 s `preStop` sleep plus Spring's graceful shutdown inside a 40 s grace period, requests and limits, a non-root user, pods spread across nodes.
   The pod name is sent back as `X-Served-By`.
 - `redis.yaml`: one Redis without persistence (a single point of failure for *sharing*, not for serving).
-- `pdb.yaml`: at least 2 gateway pods stay up during a node drain. `configmap.yaml`: the settings. `service.yaml`: the cluster-internal Service.
+- `pdb.yaml`: at least 2 gateway pods stay up during a node drain. `configmap.yaml`: the settings, including the background jobs (every pod runs workers on the one Redis queue, 10 s lease). `service.yaml`: the cluster-internal Service.
+- `kill-one-pod.cmd`: deletes one gateway pod at once, for the job kill test below.
 - `optional/`: a CPU autoscaler (needs metrics-server), the LoadBalancer Service, and a Job that runs the load generator inside the cluster.
 - Secrets are never in these files. To turn authentication on or add the Anthropic key:
   `kubectl -n modelmesh create secret generic modelmesh-secrets --from-literal=auth-enabled=true --from-literal=auth-keys=PUT_KEYS_HERE`
   (use the same `tenant:role:sha256hex` format as in Security above), then `kubectl -n modelmesh rollout restart deployment/modelmesh`.
+- No tracing collector is started here (the Compose cluster has Jaeger); spans are only exported when `mesh.tracing.enabled` is set.
 
 Failure scenarios on Kubernetes:
 
@@ -647,6 +716,12 @@ java loadgen\LoadGen.java --url=http://localhost:8080/v1/chat --rate=100 --secon
 ```
 
 A rolling restart under load: the goal is zero failed requests and a "Who answered" table that shows the old pod names leaving and new ones arriving.
+
+```
+java loadgen\JobKillTest.java "--kill=deploy\k8s\kill-one-pod.cmd"
+```
+
+The job kill test on Kubernetes: one pod is deleted with no grace period while 300 jobs run; Kubernetes starts a replacement, and the jobs the dead pod held are taken over by the other pods after the 10 s lease. Expect `RESULT: PASS`.
 
 ```
 java loadgen\LoadGen.java --url=http://localhost:8080/v1/chat --rate=100 --seconds=60 --prompts=20 --max-error-pct=1 "--at=10=kubectl -n modelmesh scale deployment redis --replicas=0" "--at=35=kubectl -n modelmesh scale deployment redis --replicas=1"
@@ -933,6 +1008,64 @@ for /L %i in (1,1,15) do @curl -s -o nul -w "%{http_code} " -X POST http://local
 - **Not run:** the compose steps above until you run them.
 - Not done: a hard cap (reserving the estimated cost before the call), rolling windows, a limit on tokens rather than dollars, changing a limit without a restart.
 
+## Traffic splitting: canary and shadow (Phase 6)
+
+Two ways to try a provider on real traffic before relying on it. Both are off by default and both are set per instance, with
+properties or live through the admin endpoints (needs an admin key when authentication is on).
+
+- **Canary:** a share of requests tries one provider first. Everything else is normal, so if the canary fails the request fails over to the next
+  provider and the caller never notices (`mesh_canary_requests_total{provider}` counts the requests sent to it first).
+  The share is chosen by a hash of the tenant and the prompt: the same request always gets the same variant, on every instance, and a cached answer is never
+  from a different variant than the one that would be served now. The canary must already be a candidate for the request, so capabilities, tenant rules,
+  price limits and `enabled` still apply.
+- **Shadow:** after a request has been answered, a share of requests is sent again to the shadow provider in the background. The caller never waits for it and
+  never sees its answer or its errors. It is **not** charged to the tenant's budget, not counted as the tenant's usage, and it does not touch circuit breakers,
+  retries or the latency figures that routing uses. It runs on a small pool (`mesh.shadow.threads` 4, `mesh.shadow.queue` 64); when the pool is full the call is
+  dropped and counted, so a slow candidate cannot slow the gateway. A shadow provider that may not serve the request for real (another tenant's provider, a missing
+  capability) is not used. Streams are not shadowed.
+
+```
+GET  /admin/experiments
+POST /admin/experiments/canary?provider=mock-b&percent=10      (percent=0 turns it off)
+POST /admin/experiments/shadow?provider=mock-b&percent=25
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `mesh.canary.provider` / `mesh.canary.percent` | empty / `0` | provider to try first, and the share (0 to 100) |
+| `mesh.shadow.provider` / `mesh.shadow.percent` | empty / `0` | provider to repeat requests on in the background, and the share |
+| `mesh.shadow.threads` / `mesh.shadow.queue` | `4` / `64` | size of the shadow pool; calls beyond that are dropped |
+
+An unknown provider name or a percent outside 0 to 100 stops the start, or is a `400` through the admin endpoint.
+
+**What the shadow tells you.** `mesh_shadow_requests_total{provider,result}` counts `same` (identical text), `different`, `error` and `dropped`.
+`mesh_shadow_sum{provider,what}` adds up, over the shadow calls that finished, the shadow's latency (`latency_ms`), cost (`cost_micro_usd`) and output tokens
+(`output_tokens`) next to the same figures for the real answers to the same requests (`primary_latency_ms`, `primary_cost_micro_usd`, `primary_output_tokens`),
+so a dashboard can show "the candidate is 30% slower and 2x the cost on the same traffic". Two different models almost never give identical text, so `same` is a crude check;
+whether the answers are *good* needs a judge or a human, which is not built. The mock providers always differ (they put their own name in the text).
+
+### Try it with Docker Compose
+
+The admin endpoints work on one instance, so use gateway1 directly (port 8081). Make `mock-a` the canary for every request, so it always answers, and
+shadow everything to `mock-b`:
+
+```
+curl -X POST "http://localhost:8081/admin/experiments/canary?provider=mock-a&percent=100"
+curl -X POST "http://localhost:8081/admin/experiments/shadow?provider=mock-b&percent=100"
+for /L %i in (1,1,10) do @curl -s -o nul -X POST http://localhost:8081/v1/chat -H "Content-Type: application/json" -d "{\"prompt\":\"shadow test %i\",\"clientId\":\"c%i\"}"
+curl -s http://localhost:8081/metrics | findstr mesh_shadow
+```
+
+Expect `mesh_shadow_requests_total{provider="mock-b",result="different"} 10` and the `mesh_shadow_sum` lines. Turn them off with `percent=0`.
+
+### What has been checked, and what has not
+
+- **Run (automated):** the hash spread (10% gets 9% to 11% of 20,000 prompts), the same request always in the same variant, independent shares for canary and shadow,
+  the canary going first with the others as failover, a failing canary costing the caller nothing, a shadow that fails or is slow never changing the answer,
+  shadow calls not reaching circuit breakers or provider metrics, a full shadow pool dropping calls without holding callers up, tenant and capability rules.
+- **Not run:** the compose steps above, until you run them.
+- Not done: weights per tenant, an experiment that changes by itself (automatic promotion or rollback), scoring answers.
+
 ## Try it
 
 Cache and rate limit (with authentication off, the default):
@@ -1008,6 +1141,7 @@ With authentication off, the admin endpoints are open: demos and load tests only
 | `mesh.tracing.*` | off | request spans sent to an OTLP collector, see the tracing section |
 | `mesh.idempotency.*`, `mesh.jobs.*` | see section | idempotency keys and background jobs, see the jobs section |
 | `mesh.budget.*` | off | per-tenant spend limits, see the budgets section |
+| `mesh.canary.*`, `mesh.shadow.*` | off | canary and shadow traffic splitting, see the traffic splitting section |
 | `mesh.providers.claude.enabled` | `false` | add the real Claude provider (needs `ANTHROPIC_API_KEY`) |
 | `mesh.providers.claude.model` | `claude-haiku-5-5` | model to call |
 | `mesh.providers.claude.max-tokens` | `512` | longest reply |

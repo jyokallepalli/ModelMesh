@@ -341,6 +341,33 @@ public class Metrics {
         jobAndIdempotencyMetrics(out);
     }
 
+    private final ConcurrentHashMap<String, LongAdder> canaryAssigned = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, LongAdder> shadowResults = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, LongAdder> shadowSums = new ConcurrentHashMap<>();
+
+    /** A request was sent to the canary provider first. */
+    public void canaryAssigned(String provider) {
+        canaryAssigned.computeIfAbsent(provider, k -> new LongAdder()).increment();
+    }
+
+    /**
+     * What a shadow call came to: result is same, different, error or dropped. The sums let a dashboard compare the shadow with the
+     * real answers to the same requests: latency in ms, cost in micro-dollars and output tokens.
+     */
+    public void shadowResult(String provider, String result, long shadowMs, long primaryMs, double shadowCostUsd,
+                             double primaryCostUsd, long shadowOutTokens, long primaryOutTokens) {
+        shadowResults.computeIfAbsent(provider + "|" + result, k -> new LongAdder()).increment();
+        if (result.equals("same") || result.equals("different")) {
+            shadowSums.computeIfAbsent(provider + "|latency_ms", k -> new LongAdder()).add(shadowMs);
+            shadowSums.computeIfAbsent(provider + "|primary_latency_ms", k -> new LongAdder()).add(primaryMs);
+            shadowSums.computeIfAbsent(provider + "|cost_micro_usd", k -> new LongAdder()).add(Math.round(shadowCostUsd * 1e6));
+            shadowSums.computeIfAbsent(provider + "|primary_cost_micro_usd", k -> new LongAdder())
+                    .add(Math.round(primaryCostUsd * 1e6));
+            shadowSums.computeIfAbsent(provider + "|output_tokens", k -> new LongAdder()).add(shadowOutTokens);
+            shadowSums.computeIfAbsent(provider + "|primary_output_tokens", k -> new LongAdder()).add(primaryOutTokens);
+        }
+    }
+
     private final LongAdder budgetRejected = new LongAdder();
     private final LongAdder budgetStoreErrors = new LongAdder();
 
@@ -374,6 +401,28 @@ public class Metrics {
     }
 
     private void jobAndIdempotencyMetrics(StringBuilder out) {
+        if (!canaryAssigned.isEmpty()) {
+            out.append("# HELP mesh_canary_requests_total Requests sent first to the canary provider.\n");
+            out.append("# TYPE mesh_canary_requests_total counter\n");
+            new TreeMap<>(canaryAssigned).forEach((p, n) ->
+                    line(out, "mesh_canary_requests_total", labels("provider", p), n.sum()));
+        }
+        if (!shadowResults.isEmpty()) {
+            out.append("# HELP mesh_shadow_requests_total Background shadow calls by provider and result "
+                    + "(same, different, error, dropped).\n");
+            out.append("# TYPE mesh_shadow_requests_total counter\n");
+            new TreeMap<>(shadowResults).forEach((k, n) -> {
+                String[] parts = k.split("\\|", 2);
+                line(out, "mesh_shadow_requests_total", labels("provider", parts[0], "result", parts[1]), n.sum());
+            });
+            out.append("# HELP mesh_shadow_sum Sums over the shadow calls that finished, next to the same sums for the real answers "
+                    + "to those requests (latency in ms, cost in micro-dollars, output tokens).\n");
+            out.append("# TYPE mesh_shadow_sum counter\n");
+            new TreeMap<>(shadowSums).forEach((k, n) -> {
+                String[] parts = k.split("\\|", 2);
+                line(out, "mesh_shadow_sum", labels("provider", parts[0], "what", parts[1]), n.sum());
+            });
+        }
         if (budgetRejected.sum() > 0) {
             out.append("# HELP mesh_budget_rejected_total Requests refused because the tenant had used its budget.\n");
             out.append("# TYPE mesh_budget_rejected_total counter\n");

@@ -1,6 +1,7 @@
 package com.jyoka.modelmesh.gateway;
 
 import com.jyoka.modelmesh.api.ChatRequest;
+import com.jyoka.modelmesh.experiment.Experiments;
 import com.jyoka.modelmesh.metrics.Metrics;
 import com.jyoka.modelmesh.provider.CircuitOpenException;
 import com.jyoka.modelmesh.provider.DeadlineExceededException;
@@ -79,6 +80,7 @@ public class Gateway implements AutoCloseable {
     private final long defaultDeadlineMs;
     private final long maxDeadlineMs;
     private final AdaptiveLimits adaptive;
+    private final Experiments experiments;
 
     public Gateway(Router router, ResilientCaller caller, CircuitBreakers breakers) {
         this(router, caller, breakers, new Metrics(), 0);
@@ -113,12 +115,21 @@ public class Gateway implements AutoCloseable {
      * adaptive: per-provider limits that learn from latency (see {@link AdaptiveLimiter}); may be disabled.
      * tracer: records a span for the routing decision and for every provider call (see the tracing package).
      */
+    public Gateway(Router router, ResilientCaller caller, CircuitBreakers breakers, Metrics metrics,
+                   long hedgeDelayMs, long defaultDeadlineMs, long maxDeadlineMs,
+                   AdaptiveLimits adaptive, Tracer tracer) {
+        this(router, caller, breakers, metrics, hedgeDelayMs, defaultDeadlineMs, maxDeadlineMs, adaptive, tracer,
+                Experiments.disabled());
+    }
+
+    /** experiments: the canary (a share of requests tries one provider first) and the shadow (a share is also sent to one in the background). */
     @Autowired
     public Gateway(Router router, ResilientCaller caller, CircuitBreakers breakers, Metrics metrics,
                    @Value("${mesh.hedge.delay-ms:0}") long hedgeDelayMs,
                    @Value("${mesh.deadline.default-ms:0}") long defaultDeadlineMs,
                    @Value("${mesh.deadline.max-ms:0}") long maxDeadlineMs,
-                   AdaptiveLimits adaptive, Tracer tracer) {
+                   AdaptiveLimits adaptive, Tracer tracer, Experiments experiments) {
+        this.experiments = experiments;
         this.tracer = tracer;
         this.adaptive = adaptive;
         this.router = router;
@@ -231,8 +242,10 @@ public class Gateway implements AutoCloseable {
     public GatewayResult route(ChatRequest request, RouteOptions options) {
         Span span = tracer.startChild("gateway.route", Span.Kind.INTERNAL);
         try (Tracer.Scope ignored = tracer.open(span)) {
+            long start = System.nanoTime();
             GatewayResult result = routeTraced(request, options);
             span.attr("mesh.provider", result.provider()).attr("mesh.failovers", result.failovers());
+            shadow(request, options, result, (System.nanoTime() - start) / 1_000_000);
             return result;
         } catch (RuntimeException e) {
             span.error(e.getMessage());
@@ -242,9 +255,18 @@ public class Gateway implements AutoCloseable {
         }
     }
 
+    /** Hands a finished answer to the shadow experiment, which decides whether to repeat the request in the background. */
+    private void shadow(ChatRequest request, RouteOptions options, GatewayResult result, long ms) {
+        Usage usage = result.completion() == null || result.completion().usage() == null ? Usage.NONE
+                : result.completion().usage();
+        experiments.maybeShadow(request, options.tenant(), options.requires(), result.provider(), result.text(), usage, ms,
+                costUsd(result.provider(), usage));
+    }
+
     private GatewayResult routeTraced(ChatRequest request, RouteOptions options) {
         Deadline deadline = deadlineFor(options);
-        List<Provider> candidates = router.candidates(options, Usage.estimateTokens(request.prompt()));
+        List<Provider> candidates = experiments.applyCanary(
+                router.candidates(options, Usage.estimateTokens(request.prompt())), options.tenant(), request.prompt());
         Tracer.current().attr("mesh.candidates", candidates.stream().map(Provider::name)
                 .collect(java.util.stream.Collectors.joining(",")));
         Failures failures = new Failures();

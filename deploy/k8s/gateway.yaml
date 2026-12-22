@@ -42,7 +42,7 @@ spec:
               app.kubernetes.io/name: modelmesh
       containers:
         - name: modelmesh
-          image: modelmesh:phase5
+          image: modelmesh:local
           # The image is built locally (see the README). IfNotPresent lets a local cluster use it
           # without a registry; use a registry and a real tag anywhere else.
           imagePullPolicy: IfNotPresent
