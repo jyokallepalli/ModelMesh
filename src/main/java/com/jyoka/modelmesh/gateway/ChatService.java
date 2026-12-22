@@ -4,8 +4,11 @@ import com.jyoka.modelmesh.api.ChatRequest;
 import com.jyoka.modelmesh.cache.ResponseCache;
 import com.jyoka.modelmesh.metrics.Metrics;
 import com.jyoka.modelmesh.provider.CircuitOpenException;
+import com.jyoka.modelmesh.provider.Completion;
 import com.jyoka.modelmesh.provider.ProviderException;
 import com.jyoka.modelmesh.provider.ProviderTimeoutException;
+import com.jyoka.modelmesh.provider.StreamInterruptedException;
+import com.jyoka.modelmesh.provider.Usage;
 import com.jyoka.modelmesh.ratelimit.RateLimitExceededException;
 import com.jyoka.modelmesh.ratelimit.RateLimiter;
 import java.util.Optional;
@@ -24,6 +27,8 @@ import org.springframework.stereotype.Component;
  *      instead of calling a provider again (request coalescing)
  *   4. otherwise call the gateway (routing, retries, failover), cache the answer
  *
+ * Streaming (see {@link #stream}) follows the same steps except request coalescing.
+ *
  * Only successful answers are cached. A request with Cache-Control: no-cache
  * skips steps 2 and 3 but still stores its fresh answer. Every request is
  * counted in the metrics, with its outcome and (for successes) its latency.
@@ -31,8 +36,17 @@ import org.springframework.stereotype.Component;
 @Component
 public class ChatService {
 
-    /** cache is one of: hit, miss, coalesced, bypass. */
-    public record ChatResult(String text, String provider, int attempts, int failovers, String cache) {}
+    /**
+     * cache is one of: hit, miss, coalesced, bypass.
+     * usage is what this request itself cost in tokens: zero for a hit or a coalesced request
+     * (no provider call of its own), estimated for providers that do not report tokens.
+     */
+    public record ChatResult(String text, String provider, int attempts, int failovers, String cache,
+                             String model, Usage usage, String finishReason) {
+        public ChatResult(String text, String provider, int attempts, int failovers, String cache) {
+            this(text, provider, attempts, failovers, cache, provider, Usage.NONE, "stop");
+        }
+    }
 
     private final RateLimiter rateLimiter;
     private final ResponseCache cache;
@@ -72,10 +86,61 @@ public class ChatService {
             ChatResult result = process(request, routeBy, bypassCache, tenant);
             metrics.requestSucceeded(result.cache(), result.provider(), result.attempts(),
                     result.failovers(), (System.nanoTime() - start) / 1_000_000);
+            recordTenantTokens(tenant, result);
             return result;
         } catch (RuntimeException e) {
             metrics.requestFailed(outcomeOf(e));
             throw e;
+        }
+    }
+
+    /**
+     * Like {@link #handle}, but the answer is sent to the sink piece by piece as the provider
+     * produces it. A cache hit is sent as one piece. A fresh answer is cached once it has
+     * completed. Streams are not coalesced: two identical streams each call a provider.
+     * If every provider fails before sending anything, this throws like handle does; once text
+     * has been sent, a provider failure throws StreamInterruptedException.
+     */
+    public ChatResult stream(ChatRequest request, String routeBy, boolean bypassCache, String tenant,
+                             StreamSink sink) {
+        long start = System.nanoTime();
+        if (tenant != null) {
+            metrics.tenantRequest(tenant);
+        }
+        try {
+            ChatResult result = processStream(request, routeBy, bypassCache, tenant, sink);
+            metrics.requestSucceeded(result.cache(), result.provider(), result.attempts(),
+                    result.failovers(), (System.nanoTime() - start) / 1_000_000);
+            recordTenantTokens(tenant, result);
+            return result;
+        } catch (RuntimeException e) {
+            metrics.requestFailed(outcomeOf(e));
+            throw e;
+        }
+    }
+
+    private ChatResult processStream(ChatRequest request, String routeBy, boolean bypassCache, String tenant,
+                                     StreamSink sink) {
+        rateLimiter.check(tenant != null ? "tenant:" + tenant : request.clientId());
+        String key = ResponseCache.keyFor(tenant, request.prompt());
+
+        if (!bypassCache) {
+            Optional<GatewayResult> cached = cache.get(key);
+            if (cached.isPresent()) {
+                ChatResult hit = hit(cached.get());
+                sink.start(hit.provider(), hit.model());
+                sink.delta(hit.text());
+                return hit;
+            }
+        }
+        GatewayResult fresh = gateway.stream(request, routeBy, sink);
+        cache.put(key, fresh);
+        return from(fresh, bypassCache ? "bypass" : "miss");
+    }
+
+    private void recordTenantTokens(String tenant, ChatResult result) {
+        if (tenant != null && result.usage() != null && result.usage().totalTokens() > 0) {
+            metrics.tenantTokens(tenant, result.usage().inputTokens(), result.usage().outputTokens());
         }
     }
 
@@ -136,6 +201,9 @@ public class ChatService {
         if (e instanceof RateLimitExceededException) {
             return "rate_limited";
         }
+        if (e instanceof StreamInterruptedException) {
+            return "stream_interrupted";
+        }
         if (e instanceof ProviderTimeoutException) {
             return "timeout";
         }
@@ -148,13 +216,22 @@ public class ChatService {
         return "error";
     }
 
+    /**
+     * A fresh answer costs its tokens. A coalesced request shared another request's answer
+     * and made no provider call of its own, so it costs nothing.
+     */
     private static ChatResult from(GatewayResult result, String cacheStatus) {
-        return new ChatResult(result.text(), result.provider(), result.attempts(),
-                result.failovers(), cacheStatus);
+        Completion c = result.completion();
+        boolean shared = "coalesced".equals(cacheStatus);
+        Usage usage = (c == null || shared) ? Usage.NONE : c.usage();
+        return new ChatResult(result.text(), result.provider(), result.attempts(), result.failovers(), cacheStatus,
+                c == null ? result.provider() : c.model(), usage, c == null ? "stop" : c.finishReason());
     }
 
-    /** A cache hit made no provider call, so attempts and failovers are 0. */
+    /** A cache hit made no provider call, so attempts, failovers and tokens are 0. */
     private static ChatResult hit(GatewayResult result) {
-        return new ChatResult(result.text(), result.provider(), 0, 0, "hit");
+        Completion c = result.completion();
+        return new ChatResult(result.text(), result.provider(), 0, 0, "hit",
+                c == null ? result.provider() : c.model(), Usage.NONE, c == null ? "stop" : c.finishReason());
     }
 }

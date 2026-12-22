@@ -3,9 +3,12 @@ package com.jyoka.modelmesh.gateway;
 import com.jyoka.modelmesh.api.ChatRequest;
 import com.jyoka.modelmesh.metrics.Metrics;
 import com.jyoka.modelmesh.provider.CircuitOpenException;
+import com.jyoka.modelmesh.provider.Completion;
 import com.jyoka.modelmesh.provider.Provider;
 import com.jyoka.modelmesh.provider.ProviderException;
 import com.jyoka.modelmesh.provider.ProviderTimeoutException;
+import com.jyoka.modelmesh.provider.StreamInterruptedException;
+import com.jyoka.modelmesh.resilience.CircuitBreaker;
 import com.jyoka.modelmesh.resilience.CallResult;
 import com.jyoka.modelmesh.resilience.CircuitBreakers;
 import com.jyoka.modelmesh.resilience.ResilientCaller;
@@ -16,10 +19,14 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
@@ -168,7 +175,8 @@ public class Gateway implements AutoCloseable {
             long ms = (System.nanoTime() - start) / 1_000_000;
             router.recordLatency(provider.name(), ms);
             metrics.providerCall(provider.name(), "success", ms);
-            return new GatewayResult(result.text(), provider.name(), result.attempts(), failoversSoFar);
+            return new GatewayResult(result.text(), provider.name(), result.attempts(), failoversSoFar,
+                    result.completion());
         } catch (CircuitOpenException e) {
             metrics.providerCall(provider.name(), "circuit_open", 0);
             throw e;
@@ -176,6 +184,100 @@ public class Gateway implements AutoCloseable {
             metrics.providerCall(provider.name(), "failure", (System.nanoTime() - start) / 1_000_000);
             throw e;
         }
+    }
+
+    /**
+     * Streams an answer. Providers are tried in the router's order, as for {@link #handle}, with
+     * one attempt each (no retries, no hedging: a retry would add delay before the first word).
+     * If a provider fails or is slow before it has sent anything, the next one is tried and the
+     * client never sees the failure. Once a provider has sent its first piece the client has part
+     * of an answer, so a later failure ends the stream with a {@link StreamInterruptedException}
+     * instead of switching provider.
+     *
+     * "Slow" means no new piece for mesh.resilience.timeout-ms, both before the first piece and
+     * between pieces. The circuit breaker and the metrics see each provider just as for normal calls.
+     */
+    public GatewayResult stream(ChatRequest request, String routeBy, StreamSink sink) {
+        List<Provider> candidates = router.candidates(routeBy);
+        Failures failures = new Failures();
+        for (int i = 0; i < candidates.size(); i++) {
+            try {
+                return streamFrom(candidates.get(i), request, i, sink);
+            } catch (StreamInterruptedException e) {
+                throw e;
+            } catch (ProviderException e) {
+                failures.add(e);
+            }
+        }
+        throw failures.toException();
+    }
+
+    private GatewayResult streamFrom(Provider provider, ChatRequest request, int failoversSoFar, StreamSink sink) {
+        CircuitBreaker breaker = breakers.forProvider(provider.name());
+        if (!breaker.allowRequest()) {
+            metrics.providerCall(provider.name(), "circuit_open", 0);
+            throw new CircuitOpenException(provider.name() + " circuit is open");
+        }
+
+        long start = System.nanoTime();
+        AtomicBoolean started = new AtomicBoolean();
+        AtomicBoolean cancelled = new AtomicBoolean();
+        AtomicLong lastActivity = new AtomicLong(start);
+        Consumer<String> onDelta = text -> {
+            if (cancelled.get()) {
+                throw new ProviderException(provider.name() + " stream was cancelled");
+            }
+            if (started.compareAndSet(false, true)) {
+                sink.start(provider.name(), provider.model());
+            }
+            lastActivity.set(System.nanoTime());
+            sink.delta(text);
+        };
+
+        Future<Completion> future = executor.submit(() -> provider.stream(request, onDelta));
+        long idleLimitNanos = TimeUnit.MILLISECONDS.toNanos(caller.timeoutMs());
+        long pollMs = Math.max(1, Math.min(25, caller.timeoutMs() / 4));
+        try {
+            while (true) {
+                try {
+                    Completion completion = future.get(pollMs, TimeUnit.MILLISECONDS);
+                    long ms = (System.nanoTime() - start) / 1_000_000;
+                    breaker.recordSuccess();
+                    router.recordLatency(provider.name(), ms);
+                    metrics.providerCall(provider.name(), "success", ms);
+                    return new GatewayResult(completion.text(), provider.name(), 1, failoversSoFar, completion);
+                } catch (TimeoutException stillRunning) {
+                    if (System.nanoTime() - lastActivity.get() > idleLimitNanos) {
+                        cancelled.set(true);
+                        future.cancel(true);
+                        throw failedStream(provider, started.get(), start, breaker,
+                                new ProviderTimeoutException(provider.name() + " timed out after "
+                                        + caller.timeoutMs() + " ms without sending anything new"));
+                    }
+                }
+            }
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            ProviderException failure = cause instanceof ProviderException pe ? pe
+                    : new ProviderException(provider.name() + " error: " + cause);
+            throw failedStream(provider, started.get(), start, breaker, failure);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            cancelled.set(true);
+            future.cancel(true);
+            throw new ProviderException("request interrupted");
+        }
+    }
+
+    /** Records the failure and returns what to throw: a plain failure (can fail over) or an interrupted stream (cannot). */
+    private ProviderException failedStream(Provider provider, boolean started, long startNanos,
+                                           CircuitBreaker breaker, ProviderException failure) {
+        breaker.recordFailure();
+        metrics.providerCall(provider.name(), "failure", (System.nanoTime() - startNanos) / 1_000_000);
+        if (started) {
+            return new StreamInterruptedException(failure.getMessage());
+        }
+        return failure;
     }
 
     @Override

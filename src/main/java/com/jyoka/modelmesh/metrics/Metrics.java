@@ -44,6 +44,8 @@ public class Metrics {
     private final LongAdder hedgesWon = new LongAdder();
     private final ConcurrentHashMap<String, LongAdder> authRejections = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, LongAdder> tenantRequests = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, LongAdder> tenantInputTokens = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, LongAdder> tenantOutputTokens = new ConcurrentHashMap<>();
 
     // ---- recording ----
 
@@ -78,6 +80,24 @@ public class Metrics {
         tenantRequests.computeIfAbsent(tenant, k -> new LongAdder()).increment();
     }
 
+    /** Tokens a tenant's requests used (reported by the provider, or estimated for providers that do not report). */
+    public void tenantTokens(String tenant, long input, long output) {
+        tenantInputTokens.computeIfAbsent(tenant, k -> new LongAdder()).add(Math.max(0, input));
+        tenantOutputTokens.computeIfAbsent(tenant, k -> new LongAdder()).add(Math.max(0, output));
+    }
+
+    /** tenant -> {inputTokens, outputTokens}. */
+    public Map<String, Map<String, Long>> tokensByTenant() {
+        Map<String, Map<String, Long>> out = new TreeMap<>();
+        tenantInputTokens.forEach((tenant, in) -> {
+            Map<String, Long> entry = new java.util.LinkedHashMap<>();
+            entry.put("inputTokens", in.sum());
+            entry.put("outputTokens", tenantOutputTokens.getOrDefault(tenant, new LongAdder()).sum());
+            out.put(tenant, entry);
+        });
+        return out;
+    }
+
     public Map<String, Long> authRejections() {
         Map<String, Long> out = new TreeMap<>();
         authRejections.forEach((reason, count) -> out.put(reason, count.sum()));
@@ -93,6 +113,8 @@ public class Metrics {
     public void reset() {
         authRejections.clear();
         tenantRequests.clear();
+        tenantInputTokens.clear();
+        tenantOutputTokens.clear();
         requests.clear();
         providerCalls.clear();
         providerLatency.clear();
@@ -245,6 +267,16 @@ public class Metrics {
             out.append("# TYPE mesh_tenant_requests_total counter\n");
             new TreeMap<>(tenantRequests).forEach((tenant, count) ->
                     line(out, "mesh_tenant_requests_total", labels("tenant", tenant), count.sum()));
+        }
+
+        if (!tenantInputTokens.isEmpty()) {
+            out.append("# HELP mesh_tenant_tokens_total Tokens used per tenant (estimated for providers that do not report them).\n");
+            out.append("# TYPE mesh_tenant_tokens_total counter\n");
+            new TreeMap<>(tenantInputTokens).forEach((tenant, in) -> {
+                line(out, "mesh_tenant_tokens_total", labels("tenant", tenant, "direction", "input"), in.sum());
+                line(out, "mesh_tenant_tokens_total", labels("tenant", tenant, "direction", "output"),
+                        tenantOutputTokens.getOrDefault(tenant, new LongAdder()).sum());
+            });
         }
 
         if (!inputTokens.isEmpty()) {

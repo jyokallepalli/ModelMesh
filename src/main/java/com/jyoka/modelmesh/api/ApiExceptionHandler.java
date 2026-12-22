@@ -40,6 +40,31 @@ public class ApiExceptionHandler {
         return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(error("provider_error", e.getMessage()));
     }
 
+    /** How a gateway failure is shown to the client: HTTP status, error code, message, Retry-After seconds (or 0). */
+    public record Rendered(int status, String code, String message, long retryAfterSeconds) {}
+
+    /**
+     * The same mapping as the handlers above, for code that writes the error itself (the streaming
+     * endpoint cannot use the handlers when the client asked for text/event-stream, because the
+     * JSON error body would then not match the Accept header). Returns null for exceptions that
+     * are not gateway failures.
+     */
+    public static Rendered describe(RuntimeException e) {
+        if (e instanceof RateLimitExceededException r) {
+            return new Rendered(429, "rate_limited", e.getMessage(), Math.max(1, (r.retryAfterMs() + 999) / 1000));
+        }
+        if (e instanceof ProviderTimeoutException) {
+            return new Rendered(504, "gateway_timeout", e.getMessage(), 0);
+        }
+        if (e instanceof CircuitOpenException) {
+            return new Rendered(503, "unavailable", e.getMessage(), 0);
+        }
+        if (e instanceof ProviderException) {
+            return new Rendered(502, "provider_error", e.getMessage(), 0);
+        }
+        return null;
+    }
+
     private static Map<String, Object> error(String code, String message) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("error", code);

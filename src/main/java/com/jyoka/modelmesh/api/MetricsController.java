@@ -94,6 +94,7 @@ public class MetricsController {
         out.put("hedges", hedges);
         out.put("usage", metrics.usage());
         out.put("tenants", metrics.requestsByTenant());
+        out.put("tenantTokens", metrics.tokensByTenant());
         out.put("authRejected", metrics.authRejections());
         out.put("latencyMs", metrics.requestLatency());
         out.put("providers", providers);

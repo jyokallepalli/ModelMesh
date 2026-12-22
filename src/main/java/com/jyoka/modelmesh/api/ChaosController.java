@@ -35,13 +35,34 @@ public class ChaosController {
         if (rate < 0.0 || rate > 1.0 || ms < 0) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "rate must be 0..1 and ms must be >= 0");
         }
-        MockProvider mock = router.providers().stream()
+        MockProvider mock = mock(name);
+        mock.setSlowTail(rate, ms);
+        return Map.of("provider", name, "slowRate", mock.slowRate(), "slowMs", mock.slowMs());
+    }
+
+    /**
+     * Controls for streamed answers from a mock provider: cutAfter=3 makes its streams fail after 3
+     * pieces (-1 turns that off), chunkDelayMs is the pause between pieces.
+     */
+    @PostMapping("/providers/{name}/stream")
+    public Map<String, Object> stream(@PathVariable("name") String name,
+                                      @RequestParam(value = "cutAfter", defaultValue = "-1") int cutAfter,
+                                      @RequestParam(value = "chunkDelayMs", defaultValue = "15") long chunkDelayMs) {
+        if (chunkDelayMs < 0) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "chunkDelayMs must be >= 0");
+        }
+        MockProvider mock = mock(name);
+        mock.setCutStreamAfter(cutAfter);
+        mock.setChunkDelayMs(chunkDelayMs);
+        return Map.of("provider", name, "cutAfter", mock.cutStreamAfter(), "chunkDelayMs", mock.chunkDelayMs());
+    }
+
+    private MockProvider mock(String name) {
+        return router.providers().stream()
                 .filter(p -> p.name().equals(name) && p instanceof MockProvider)
                 .map(p -> (MockProvider) p)
                 .findFirst()
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "no mock provider named " + name));
-        mock.setSlowTail(rate, ms);
-        return Map.of("provider", name, "slowRate", mock.slowRate(), "slowMs", mock.slowMs());
     }
 
     /** Set the hedge delay in ms; 0 turns hedging off. */

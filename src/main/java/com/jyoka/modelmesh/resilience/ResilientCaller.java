@@ -2,6 +2,7 @@ package com.jyoka.modelmesh.resilience;
 
 import com.jyoka.modelmesh.api.ChatRequest;
 import com.jyoka.modelmesh.provider.CircuitOpenException;
+import com.jyoka.modelmesh.provider.Completion;
 import com.jyoka.modelmesh.provider.Provider;
 import com.jyoka.modelmesh.provider.ProviderException;
 import com.jyoka.modelmesh.provider.ProviderTimeoutException;
@@ -53,11 +54,11 @@ public class ResilientCaller implements AutoCloseable {
                 throw new CircuitOpenException(provider.name() + " circuit is open");
             }
             try {
-                String text = callOnce(provider, request);
+                Completion completion = callOnce(provider, request);
                 if (breaker != null) {
                     breaker.recordSuccess();
                 }
-                return new CallResult(text, attempt);
+                return new CallResult(completion.text(), attempt, completion);
             } catch (ProviderException e) {
                 if (breaker != null) {
                     breaker.recordFailure();
@@ -76,8 +77,13 @@ public class ResilientCaller implements AutoCloseable {
         throw new ProviderException(message);
     }
 
-    private String callOnce(Provider provider, ChatRequest request) {
-        Future<String> future = executor.submit(() -> provider.chat(request));
+    /** The time one attempt may take (and, for streams, the longest pause between two pieces). */
+    public long timeoutMs() {
+        return timeoutMs;
+    }
+
+    private Completion callOnce(Provider provider, ChatRequest request) {
+        Future<Completion> future = executor.submit(() -> provider.complete(request));
         try {
             return future.get(timeoutMs, TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {

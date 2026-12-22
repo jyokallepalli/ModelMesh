@@ -1,7 +1,9 @@
 package com.jyoka.modelmesh.provider;
 
 import com.jyoka.modelmesh.api.ChatRequest;
+import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.Consumer;
 
 /**
  * Fake provider so the gateway runs and is testable with no API key.
@@ -17,6 +19,8 @@ public class MockProvider implements Provider {
     private volatile double slowRate;
     private volatile long slowMs;
     private final double cost;
+    private volatile long chunkDelayMs = 15;
+    private volatile int cutStreamAfter = -1;
 
     public MockProvider(String name, long latencyMs, double failureRate) {
         this(name, latencyMs, failureRate, 1.0);
@@ -62,20 +66,85 @@ public class MockProvider implements Provider {
     }
 
     @Override
+    public String model() {
+        return "mock";
+    }
+
+    /** Pause between the pieces of a streamed answer. */
+    public void setChunkDelayMs(long ms) {
+        this.chunkDelayMs = Math.max(0, ms);
+    }
+
+    public long chunkDelayMs() {
+        return chunkDelayMs;
+    }
+
+    /**
+     * Makes streamed answers fail after this many pieces have been sent (a provider that dies
+     * half way through an answer). A negative number turns it off.
+     */
+    public void setCutStreamAfter(int pieces) {
+        this.cutStreamAfter = pieces;
+    }
+
+    public int cutStreamAfter() {
+        return cutStreamAfter;
+    }
+
+    @Override
     public String chat(ChatRequest request) {
+        waitAndMaybeFail();
+        return answer(request);
+    }
+
+    /**
+     * The first piece comes after the normal latency (like a real model's time to first token),
+     * then one piece every chunkDelayMs. Failing outright happens before any piece is sent, so
+     * the gateway can fail over; a cut stream fails after some pieces were sent, so it cannot.
+     */
+    @Override
+    public Completion stream(ChatRequest request, Consumer<String> onDelta) {
+        waitAndMaybeFail();
+        String text = answer(request);
+        List<String> chunks = Completion.chunks(text);
+        for (int i = 0; i < chunks.size(); i++) {
+            if (cutStreamAfter >= 0 && i >= cutStreamAfter) {
+                throw new ProviderException(name + " stream was cut");
+            }
+            if (i > 0) {
+                pause(chunkDelayMs);
+            }
+            onDelta.accept(chunks.get(i));
+        }
+        return new Completion(text, model(),
+                new Usage(Usage.estimateTokens(request.prompt()), Usage.estimateTokens(text), true),
+                FinishReason.STOP);
+    }
+
+    private String answer(ChatRequest request) {
+        return "[" + name + "] echo: " + request.prompt();
+    }
+
+    private void waitAndMaybeFail() {
         long sleepMs = latencyMs;
         if (slowRate > 0 && ThreadLocalRandom.current().nextDouble() < slowRate) {
             sleepMs = slowMs;
         }
+        pause(sleepMs);
+        if (ThreadLocalRandom.current().nextDouble() < failureRate) {
+            throw new ProviderException(name + " failed");
+        }
+    }
+
+    private void pause(long ms) {
+        if (ms <= 0) {
+            return;
+        }
         try {
-            Thread.sleep(sleepMs);
+            Thread.sleep(ms);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new ProviderException(name + " interrupted");
         }
-        if (ThreadLocalRandom.current().nextDouble() < failureRate) {
-            throw new ProviderException(name + " failed");
-        }
-        return "[" + name + "] echo: " + request.prompt();
     }
 }

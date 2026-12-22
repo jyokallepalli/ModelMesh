@@ -19,6 +19,7 @@ key is needed.
 - [x] Stage 10: Docker Compose with Prometheus and a Grafana dashboard
 - [x] Stage 11: optional real Claude provider with token and cost tracking
 - [x] Phase 1: API-key authentication, admin roles, per-tenant cache and rate limit
+- [x] Phase 2: streaming responses, normalized provider answers, token accounting per tenant
 
 ## Run
 
@@ -382,6 +383,70 @@ stops the gateway at startup. Error messages never echo the key or the path.
 **Limits.** There is no TLS here (put the gateway behind one), keys cannot be revoked without a
 restart, there are no per-tenant limits yet (every tenant gets the same bucket size), and `/metrics`
 is open unless you restrict it at the network level.
+
+## Streaming and token accounting
+
+### Streaming: `POST /v1/chat/stream`
+
+Same request body as `/v1/chat`, but the answer arrives piece by piece as server-sent events, so the user
+sees the first words after the model starts talking instead of after it finishes.
+
+```
+curl -N -X POST http://localhost:8080/v1/chat/stream -H "Content-Type: application/json" -d "{\"prompt\":\"hello streaming\"}"
+```
+
+| Event | When | Data |
+|---|---|---|
+| `meta` | before the first piece | `provider`, `model` |
+| `delta` | for each piece | `text` |
+| `done` | at the end | `cache`, `failovers`, `finishReason`, `inputTokens`, `outputTokens`, `estimated`, `ttftMs`, `latencyMs` |
+| `error` | the stream broke after it started | `code` `stream_interrupted`, `message` |
+
+How it behaves:
+
+- **Failover only before the first piece.** If the provider fails or times out before sending anything, the
+  gateway tries the next one, exactly as for `/v1/chat`. Nothing has been written yet, so a total failure is a
+  normal HTTP error (429, 502, 503, 504) with the usual JSON body.
+- **After the first piece there is no failover.** Text has already reached the client, and switching provider
+  would splice two different answers together. The client gets an `error` event with `stream_interrupted` (the
+  HTTP status is already 200 by then) and can retry.
+- One attempt per provider: no retries and no hedging while streaming. The idle timeout
+  (`mesh.resilience.timeout-ms`) applies before the first piece and between pieces.
+- Failed streams count against the provider's circuit breaker and appear in the provider call metrics.
+- A cache hit is sent as a single `delta`. A fresh streamed answer is stored in the cache when it completes.
+  Streams are not coalesced (two identical requests at once make two provider calls).
+- Known limit: if the client disconnects, the provider call is not cancelled and runs to its end.
+
+To see a mid-stream failure on the mock providers:
+
+```
+curl -X POST "http://localhost:8080/admin/providers/mock-a/stream?cutAfter=3&chunkDelayMs=50"
+```
+
+### Normalized answers and token usage
+
+Every provider returns the same shape internally: text, model, finish reason and usage. `/v1/chat` now
+includes `model`, `finishReason` (`stop`, `length` or `other`) and `usage` (`inputTokens`, `outputTokens`,
+`estimated`). Claude reports real token counts. Providers that do not (the mocks) get an estimate of about
+one token per four characters, marked `estimated: true`; estimates are never added to the global cost
+counters. A cache hit reports zero usage, because no provider was called.
+
+Tokens are also counted per tenant: `mesh_tenant_tokens_total{tenant,direction}` in `/metrics` and
+`tenantTokens` in `/admin/metrics`.
+
+### Testing against the real provider
+
+The normal tests use the mock and a fake SSE server, so they need no key. `ClaudeLiveTest` calls the real
+API and is skipped unless `ANTHROPIC_API_KEY` is set (it uses a tiny prompt and at most 64 output tokens;
+set `MESH_LIVE_MODEL` to pick the model). To measure a live gateway, start it with the Claude provider (see
+above) and run:
+
+```
+java tools/StreamCheck.java --prompt="Explain TCP slow start in two sentences"
+```
+
+It prints time to first piece, total time, number of pieces and the usage from the `done` event, and compares
+it with the same request through `/v1/chat`. Add `--api-key=demo-user-key` when authentication is on.
 
 ## Try it
 
