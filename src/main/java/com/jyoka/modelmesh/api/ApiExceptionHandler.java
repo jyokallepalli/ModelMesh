@@ -1,6 +1,7 @@
 package com.jyoka.modelmesh.api;
 
 import com.jyoka.modelmesh.idempotency.IdempotencyInProgressException;
+import com.jyoka.modelmesh.budget.BudgetExceededException;
 import com.jyoka.modelmesh.idempotency.IdempotencyMismatchException;
 import com.jyoka.modelmesh.jobs.JobNotFoundException;
 import com.jyoka.modelmesh.jobs.JobQueueFullException;
@@ -80,6 +81,15 @@ public class ApiExceptionHandler {
         return ResponseEntity.status(HttpStatus.NOT_FOUND).body(error("not_found", e.getMessage()));
     }
 
+    @ExceptionHandler(BudgetExceededException.class)
+    public ResponseEntity<Map<String, Object>> budgetExceeded(BudgetExceededException e) {
+        Map<String, Object> body = error("budget_exceeded", e.getMessage());
+        body.put("limitUsd", e.limitUsd());
+        body.put("spentUsd", e.spentUsd());
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                .header("Retry-After", String.valueOf(e.retryAfterSeconds())).body(body);
+    }
+
     @ExceptionHandler(JobQueueFullException.class)
     public ResponseEntity<Map<String, Object>> jobQueueFull(JobQueueFullException e) {
         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).header("Retry-After", "5")
@@ -136,6 +146,9 @@ public class ApiExceptionHandler {
         }
         if (e instanceof JobQueueFullException) {
             return new Rendered(503, "queue_full", e.getMessage(), 5);
+        }
+        if (e instanceof BudgetExceededException b) {
+            return new Rendered(429, "budget_exceeded", e.getMessage(), b.retryAfterSeconds());
         }
         return null;
     }

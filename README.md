@@ -26,6 +26,7 @@ key is needed.
 - [x] Phase 6, step 1: adaptive concurrency limits and load shedding
 - [x] Phase 6, step 2: request ids and distributed tracing (OTLP to Jaeger)
 - [x] Phase 6, step 3: idempotency keys and background jobs on a Redis queue
+- [x] Phase 6, step 4: per-tenant spend budgets, and a kill test for the job queue
 
 ## Run
 
@@ -849,9 +850,87 @@ Metrics: `mesh_idempotent_requests_total{result}`, `mesh_jobs_queued`, `mesh_job
   contract on the in-memory and the Redis backend (the Redis one needs a Redis on localhost:6379 and is skipped without one; CI starts it),
   claims by 8 competing threads, lease expiry, `job_lost`, a slow worker that cannot overwrite the new owner, retries, tenant isolation,
   the trace link, and two instances on one Redis (40 jobs, each done once; five jobs taken by an instance that "died" are finished by the other).
-- **Not run:** the endpoints on the compose cluster until you run the steps above; killing a real container in the middle of a job.
+- **Run (by hand, compose cluster):** a job submitted to one instance, finished and read through the load balancer; the same key sent again was answered from another instance with `Idempotent-Replay: true` and queued nothing; a different request with the same key got `422`.
+- **Not run yet:** killing a real container in the middle of jobs, see the kill test below.
 - Limits: at-least-once means a job's provider call can happen twice after a crash (use `Idempotency-Key` on your side, not here, for side effects);
   workers poll instead of blocking on Redis; there is no way to cancel a job or to list jobs; results are kept in Redis memory.
+
+### Kill test: stop an instance while it holds jobs
+
+`loadgen/JobKillTest.java` submits jobs through the load balancer, runs a command you give it (kill a container) while they
+are being worked on, then reads every job and checks that it succeeded, with the answer to its own prompt.
+
+```
+java loadgen\JobKillTest.java "--kill=docker kill compose-gateway2-1"
+```
+
+Options: `--jobs=300`, `--kill-after-ms=700`, `--url=http://localhost:8080`, `--timeout-s=90`, `--api-key=KEY`. It prints how many jobs
+succeeded, failed or never finished, and **how many were taken over** (`attempts` above 1: their first worker died, another
+instance finished them after the lease ran out). Exit code 0 only if every accepted job succeeded. The compose file uses a
+10 second lease (`JOB_LEASE_MS`) so the test is quick; start the instance again afterwards with
+`docker compose -f deploy\compose\docker-compose.cluster.yml start gateway2`.
+
+What to expect: all jobs succeed; a handful (about as many as the killed instance had in hand, up to its 4 workers) show
+`attempts` 2; the total time is a few seconds more than without the kill, because those jobs wait for the lease.
+If the killed instance had no job in its hands at that moment the count is 0: run again with `--kill-after-ms=300`.
+(The tool itself was checked against a fake server; the first run against the real cluster is yours.)
+
+## Per-tenant budgets (Phase 6)
+
+A tenant can have a spend limit in US dollars per period. When the tenant has used it, its requests get
+`429 budget_exceeded` with `Retry-After` set to the seconds until the period ends, and no provider is called.
+
+```
+GET /v1/usage      (what the calling tenant has spent in this period)
+{"tenant":"acme","budgetEnabled":true,"windowStart":"2026-12-22T00:00:00Z","windowEnd":"2026-12-23T00:00:00Z","spentUsd":0.000552,"limitUsd":0.0005,"remainingUsd":0.0}
+```
+
+- **Needs authentication** (`mesh.auth.enabled=true`): the tenant is the authenticated caller. Without a tenant nothing is limited.
+- **What is charged:** the cost of each answer (tokens times the provider's prices, as in `costUsd`). A provider with no prices set costs 0
+  and is never limited. Answers from the cache, and requests that share another request's answer, cost nothing and are still served
+  when the budget is used up.
+- **Where it is checked:** before a provider is called (chat, streaming, the MCP tool), and when a job is accepted; a job that already
+  runs is charged like any answer. A refused job submit is `429`, not a failed job later.
+- **A soft cap:** requests that were already running when the limit was reached finish and are charged, so a tenant can go over by
+  what was in flight (its concurrent requests times the cost of one).
+- **Shared by all instances** through Redis when `mesh.redis.enabled=true` (one counter per tenant and period, whole micro-dollars,
+  atomic `INCRBY`); in memory otherwise. If Redis fails the request goes ahead and `mesh_budget_store_errors_total` counts it, like the rate limit.
+- **The period** is `mesh.budget.window-seconds` long, aligned to the clock: the default 86,400 is a UTC day. There is no rolling window.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `mesh.budget.enabled` | `false` | turn budgets on |
+| `mesh.budget.window-seconds` | `86400` | length of a period |
+| `mesh.budget.default-usd` | `0` | limit for every tenant (0 = no limit) |
+| `mesh.budget.tenants` | empty | own limits: `acme:5.0,ops:20` (0 = no limit); a mistake stops the start with a message |
+
+Metrics: `mesh_budget_rejected_total`, `mesh_budget_store_errors_total`, and refused requests show as `budget_exceeded` in the request outcomes.
+
+### Try it with Docker Compose
+
+Budgets need keys, so use the demo keys from the Security section (`demo-user-key` is tenant `acme`). In the Command Prompt:
+
+```
+set AUTH_ENABLED=true
+set AUTH_KEYS=acme:user:c508c5bec6c75b75d0e4cce778a48f4bb251ced08f574dffc380f976311f21eb,ops:admin:ac5bb3526d3be432ba19fb1fc0712d350c160bd2169cd24401c9fcaeaac2d860
+set BUDGET=true
+set BUDGET_TENANTS=acme:0.0005
+docker compose -f deploy\compose\docker-compose.cluster.yml up -d
+```
+
+The two mock providers charge about $0.00013 and $0.00007 per short answer, so `acme` gets roughly 4 to 8 answers and then `429`, whichever instance the load balancer picks (15 requests stay under the rate limit's burst of 20):
+
+```
+for /L %i in (1,1,15) do @curl -s -o nul -w "%{http_code} " -X POST http://localhost:8080/v1/chat -H "Authorization: Bearer demo-user-key" -H "Content-Type: application/json" -d "{\"prompt\":\"budget test %i\"}"
+```
+
+`GET /v1/usage` with the same key shows the spend; the `ops` tenant has no limit and keeps working.
+
+### What has been checked, and what has not
+
+- **Run (automated):** the stores (in memory and on a real Redis, including 12 threads adding at once), the limit and the reset at the end of the period (fake clock), per-tenant limits, a failing store, the pipeline (refused before a provider is called, cached answers still served, other tenants unaffected, jobs refused at submit and charged by workers), and the error mapping.
+- **Not run:** the compose steps above until you run them.
+- Not done: a hard cap (reserving the estimated cost before the call), rolling windows, a limit on tokens rather than dollars, changing a limit without a restart.
 
 ## Try it
 
@@ -927,6 +1006,7 @@ With authentication off, the admin endpoints are open: demos and load tests only
 | `mesh.adaptive.*` | off | adaptive concurrency limits, see the Phase 6 section |
 | `mesh.tracing.*` | off | request spans sent to an OTLP collector, see the tracing section |
 | `mesh.idempotency.*`, `mesh.jobs.*` | see section | idempotency keys and background jobs, see the jobs section |
+| `mesh.budget.*` | off | per-tenant spend limits, see the budgets section |
 | `mesh.providers.claude.enabled` | `false` | add the real Claude provider (needs `ANTHROPIC_API_KEY`) |
 | `mesh.providers.claude.model` | `claude-haiku-5-5` | model to call |
 | `mesh.providers.claude.max-tokens` | `512` | longest reply |

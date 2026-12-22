@@ -43,6 +43,7 @@ public class JobService {
         RouteOptions.fromHeaders(request.routeBy(), request.require(), request.maxCostUsd(), request.timeoutMs(), tenant);
         Supplier<String> accept = () -> {
             chat.checkRateLimit(tenant, request.clientId());
+            chat.checkBudget(tenant); // a tenant with no budget left learns it now, not from a failed job later
             if (backend.queued() >= maxQueued) {
                 throw new JobQueueFullException(maxQueued);
             }

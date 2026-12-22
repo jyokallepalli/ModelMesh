@@ -1,6 +1,8 @@
 package com.jyoka.modelmesh.gateway;
 
 import com.jyoka.modelmesh.api.ChatRequest;
+import com.jyoka.modelmesh.budget.BudgetExceededException;
+import com.jyoka.modelmesh.budget.BudgetService;
 import com.jyoka.modelmesh.cache.ResponseCache;
 import com.jyoka.modelmesh.tracing.Tracer;
 import com.jyoka.modelmesh.metrics.Metrics;
@@ -63,6 +65,7 @@ public class ChatService {
     private final ResponseCache cache;
     private final Gateway gateway;
     private final Metrics metrics;
+    private final BudgetService budget;
     private final ConcurrentHashMap<String, CompletableFuture<GatewayResult>> inFlight =
             new ConcurrentHashMap<>();
 
@@ -70,12 +73,26 @@ public class ChatService {
         this(rateLimiter, cache, gateway, new Metrics());
     }
 
-    @Autowired
     public ChatService(RateLimiter rateLimiter, ResponseCache cache, Gateway gateway, Metrics metrics) {
+        this(rateLimiter, cache, gateway, metrics, BudgetService.disabled());
+    }
+
+    @Autowired
+    public ChatService(RateLimiter rateLimiter, ResponseCache cache, Gateway gateway, Metrics metrics,
+                       BudgetService budget) {
         this.rateLimiter = rateLimiter;
         this.cache = cache;
         this.gateway = gateway;
         this.metrics = metrics;
+        this.budget = budget;
+    }
+
+    /**
+     * Refuses the tenant with BudgetExceededException when it has used its budget for the current period. Called before
+     * every provider call and when a job is accepted; cache hits and shared answers do not need it.
+     */
+    public void checkBudget(String tenant) {
+        budget.check(tenant);
     }
 
     /** Same as the four-argument form with no tenant (authentication off). */
@@ -201,6 +218,7 @@ public class ChatService {
                 return hit;
             }
         }
+        checkBudget(tenant);
         GatewayResult fresh = gateway.routeStream(request, options, sink);
         cache.put(key, fresh);
         return from(fresh, bypassCache ? "bypass" : "miss");
@@ -212,6 +230,7 @@ public class ChatService {
         }
         if (tenant != null && result.costUsd() > 0) {
             metrics.tenantCost(tenant, result.costUsd());
+            budget.charge(tenant, result.costUsd());
         }
     }
 
@@ -225,6 +244,7 @@ public class ChatService {
         String key = ResponseCache.keyFor(tenant, request.prompt(), options.requires());
 
         if (bypassCache) {
+            checkBudget(tenant);
             GatewayResult fresh = gateway.route(request, options);
             cache.put(key, fresh);
             return from(fresh, "bypass");
@@ -247,6 +267,7 @@ public class ChatService {
                 mine.complete(cached.get());
                 return hit(cached.get());
             }
+            checkBudget(tenant);
             GatewayResult result = gateway.route(request, options);
             cache.put(key, result);
             mine.complete(result);
@@ -276,6 +297,9 @@ public class ChatService {
     private static String outcomeOf(RuntimeException e) {
         if (e instanceof RateLimitExceededException) {
             return "rate_limited";
+        }
+        if (e instanceof BudgetExceededException) {
+            return "budget_exceeded";
         }
         if (e instanceof StreamInterruptedException) {
             return "stream_interrupted";

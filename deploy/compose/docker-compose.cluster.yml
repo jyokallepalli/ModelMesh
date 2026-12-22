@@ -24,6 +24,14 @@ x-gateway: &gateway
     MESH_TRACING_ENABLED: ${TRACING:-true}
     MESH_TRACING_OTLP_ENDPOINT: http://jaeger:4318
     MESH_JOBS_ENABLED: ${JOBS:-true}
+    # a job whose instance dies is taken over after its lease runs out; short here so the kill test is quick,
+    # keep the lease above your longest request in real use (default 60000)
+    MESH_JOBS_LEASE_MS: ${JOB_LEASE_MS:-10000}
+    MESH_JOBS_RECOVER_INTERVAL_MS: ${JOB_RECOVER_MS:-2000}
+    # per-tenant spend limits (need AUTH_ENABLED=true): BUDGET=true, BUDGET_USD for every tenant, BUDGET_TENANTS=acme:0.5,ops:5
+    MESH_BUDGET_ENABLED: ${BUDGET:-false}
+    MESH_BUDGET_DEFAULT_USD: ${BUDGET_USD:-0}
+    MESH_BUDGET_TENANTS: ${BUDGET_TENANTS:-}
   healthcheck:
     # the JRE image has no curl: speak HTTP by hand through bash
     test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/8080 && printf 'GET /actuator/health/readiness HTTP/1.0\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q 200"]

@@ -341,6 +341,19 @@ public class Metrics {
         jobAndIdempotencyMetrics(out);
     }
 
+    private final LongAdder budgetRejected = new LongAdder();
+    private final LongAdder budgetStoreErrors = new LongAdder();
+
+    /** A request was refused because its tenant had used its budget. */
+    public void budgetRejected() {
+        budgetRejected.increment();
+    }
+
+    /** The budget store failed and the request was let through without a check. */
+    public void budgetStoreError() {
+        budgetStoreErrors.increment();
+    }
+
     private final ConcurrentHashMap<String, LongAdder> idempotency = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, LongAdder> jobsFinished = new ConcurrentHashMap<>();
     private volatile Supplier<long[]> jobSource = null;
@@ -361,6 +374,16 @@ public class Metrics {
     }
 
     private void jobAndIdempotencyMetrics(StringBuilder out) {
+        if (budgetRejected.sum() > 0) {
+            out.append("# HELP mesh_budget_rejected_total Requests refused because the tenant had used its budget.\n");
+            out.append("# TYPE mesh_budget_rejected_total counter\n");
+            line(out, "mesh_budget_rejected_total", "", budgetRejected.sum());
+        }
+        if (budgetStoreErrors.sum() > 0) {
+            out.append("# HELP mesh_budget_store_errors_total Budget checks skipped because the store failed.\n");
+            out.append("# TYPE mesh_budget_store_errors_total counter\n");
+            line(out, "mesh_budget_store_errors_total", "", budgetStoreErrors.sum());
+        }
         if (!idempotency.isEmpty()) {
             out.append("# HELP mesh_idempotent_requests_total Requests that carried an Idempotency-Key, by result "
                     + "(new, replay, in_progress, mismatch, error).\n");
