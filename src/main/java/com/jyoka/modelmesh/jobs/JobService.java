@@ -26,12 +26,23 @@ public class JobService {
     private final ChatService chat;
     private final IdempotencyService idempotency;
     private final long maxQueued;
+    private final long submitClaimMs;
 
     public JobService(JobBackend backend, ChatService chat, IdempotencyService idempotency, long maxQueued) {
+        this(backend, chat, idempotency, maxQueued, 10_000);
+    }
+
+    /**
+     * submitClaimMs is how long an Idempotency-Key stays "in progress" while a submit runs. Accepting a job takes
+     * milliseconds, so this is short: if the instance dies in the middle, the client's retry is only held back this long.
+     */
+    public JobService(JobBackend backend, ChatService chat, IdempotencyService idempotency, long maxQueued,
+                      long submitClaimMs) {
         this.backend = backend;
         this.chat = chat;
         this.idempotency = idempotency;
         this.maxQueued = Math.max(1, maxQueued);
+        this.submitClaimMs = Math.max(1, submitClaimMs);
     }
 
     /**
@@ -58,7 +69,7 @@ public class JobService {
         }
         String fingerprint = Fingerprint.of("job", request.prompt(), request.clientId(), request.routeBy(),
                 request.require(), request.maxCostUsd(), request.timeoutMs(), Boolean.toString(request.bypassCache()));
-        IdempotencyService.Result result = idempotency.run(tenant, idempotencyKey, fingerprint, accept);
+        IdempotencyService.Result result = idempotency.run(tenant, idempotencyKey, fingerprint, accept, submitClaimMs);
         return new Submitted(result.body(), result.replay());
     }
 

@@ -60,11 +60,19 @@ public class IdempotencyService {
      * @param work runs at most once per key; returns the answer as text to store
      */
     public Result run(String tenant, String key, String fingerprint, Supplier<String> work) {
+        return run(tenant, key, fingerprint, work, inProgressMs);
+    }
+
+    /**
+     * The same, with its own time that the key is held while the work runs. If the instance dies in the middle, a retry
+     * gets 409 until this time is over, so quick work (accepting a job) should use a short one.
+     */
+    public Result run(String tenant, String key, String fingerprint, Supplier<String> work, long holdMs) {
         validate(key);
         String scoped = (tenant == null ? "anonymous" : tenant) + "|" + key;
         IdempotencyStore.Claim claim;
         try {
-            claim = store.claim(scoped, fingerprint, inProgressMs);
+            claim = store.claim(scoped, fingerprint, Math.max(1, holdMs));
         } catch (RuntimeException e) {
             metrics.idempotency("error");
             log.warn("Idempotency store unavailable ({}); running the request without protection", e.toString());

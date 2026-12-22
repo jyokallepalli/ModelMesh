@@ -83,7 +83,9 @@ public class JobKillTest {
             final int n = i;
             pool.submit(() -> {
                 String body = "{\"prompt\":\"kill test job " + n + "\",\"clientId\":\"kt-" + n + "\"}";
-                for (int attempt = 0; attempt < 5; attempt++) { // the load balancer may hit the dying instance once
+                String last = "no answer";
+                // the load balancer may hit the dying instance once; a key it held stays "in progress" for a few seconds
+                for (int attempt = 0; attempt < 40; attempt++) {
                     try {
                         HttpResponse<String> r = http.send(HttpRequest.newBuilder(URI.create(url + "/v1/jobs"))
                                 .timeout(Duration.ofSeconds(10)).header("Content-Type", "application/json")
@@ -96,20 +98,21 @@ public class JobKillTest {
                             ids.put(m.group(1), n);
                             return;
                         }
+                        last = "HTTP " + r.statusCode() + " " + r.body();
                         if (r.statusCode() != 502 && r.statusCode() != 503 && r.statusCode() != 409) {
                             rejected.add("job " + n + ": HTTP " + r.statusCode() + " " + r.body());
                             return;
                         }
                     } catch (Exception e) {
-                        // try again
+                        last = e.toString();
                     }
                     try {
-                        Thread.sleep(200);
+                        Thread.sleep(500);
                     } catch (InterruptedException ie) {
                         return;
                     }
                 }
-                rejected.add("job " + n + ": not accepted after 5 tries");
+                rejected.add("job " + n + ": not accepted after 40 tries, last answer: " + last);
             });
         }
         pool.shutdown();

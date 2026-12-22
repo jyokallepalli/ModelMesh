@@ -840,6 +840,7 @@ How it works:
 | `mesh.jobs.recover-interval-ms` | `5000` | how often each instance looks for expired leases |
 | `mesh.jobs.retention-seconds` | `86400` | how long finished jobs are kept |
 | `mesh.jobs.max-queued` | `10000` | queue length at which new jobs get `queue_full` |
+| `mesh.jobs.submit-claim-seconds` | `10` | how long a key stays "in progress" while a job is being accepted; if the instance dies at that moment the client's retry gets `409` for this long |
 
 Metrics: `mesh_idempotent_requests_total{result}`, `mesh_jobs_queued`, `mesh_jobs_running`,
 `mesh_jobs_finished_total{outcome}` (`succeeded`, `failed`, `retried`, `superseded`).

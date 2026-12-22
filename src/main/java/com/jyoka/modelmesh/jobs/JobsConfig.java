@@ -29,8 +29,9 @@ public class JobsConfig {
 
     @Bean
     public JobService jobService(JobBackend backend, ChatService chat, IdempotencyService idempotency,
-                                 @Value("${mesh.jobs.max-queued:10000}") long maxQueued) {
-        return new JobService(backend, chat, idempotency, maxQueued);
+                                 @Value("${mesh.jobs.max-queued:10000}") long maxQueued,
+                                 @Value("${mesh.jobs.submit-claim-seconds:10}") long submitClaimSeconds) {
+        return new JobService(backend, chat, idempotency, maxQueued, Math.max(1, submitClaimSeconds) * 1000);
     }
 
     @Bean(initMethod = "start", destroyMethod = "stop")
