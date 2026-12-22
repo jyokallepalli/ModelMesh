@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: modelmesh
+  labels:
+    app.kubernetes.io/name: modelmesh
+    app.kubernetes.io/part-of: modelmesh
+spec:
+  selector:
+    app.kubernetes.io/name: modelmesh
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

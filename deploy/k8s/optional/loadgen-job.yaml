@@ -1,0 +1,37 @@
+# Optional. Runs the separate load generator INSIDE the cluster, against the Service, so the
+# numbers do not include your laptop's network. First put the source in a ConfigMap:
+#   kubectl -n modelmesh create configmap loadgen --from-file=loadgen/LoadGen.java
+# then: kubectl apply -f deploy/k8s/optional/loadgen-job.yaml
+# and:  kubectl -n modelmesh logs -f job/loadgen
+# Change --rate and --seconds below to taste. Delete it with: kubectl -n modelmesh delete job loadgen
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: loadgen
+  namespace: modelmesh
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: loadgen
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: loadgen
+          image: eclipse-temurin:21-jdk
+          command: ["java", "/src/LoadGen.java", "--url=http://modelmesh/v1/chat", "--rate=100", "--seconds=60", "--max-error-pct=1"]
+          volumeMounts:
+            - name: src
+              mountPath: /src
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              memory: 512Mi
+      volumes:
+        - name: src
+          configMap:
+            name: loadgen

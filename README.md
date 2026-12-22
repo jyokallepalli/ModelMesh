@@ -22,6 +22,7 @@ key is needed.
 - [x] Phase 2: streaming responses, normalized provider answers, token accounting per tenant
 - [x] Phase 3: capability and cost-aware routing, request deadlines, per-provider policies and concurrency caps
 - [x] Phase 4: MCP server (`POST /mcp`) exposing the gateway as tools, plus a small MCP client
+- [x] Phase 5: multi-instance cluster (Compose + nginx), Kubernetes manifests, open-loop load generator, failure scenarios
 
 ## Run
 
@@ -545,6 +546,114 @@ no resources or prompts, no change notifications, and no OAuth: access is the ga
 tested against this project's own client and the rules in the specification, not against a third-party MCP
 client.
 
+## Several instances, Kubernetes and failure tests (Phase 5)
+
+### What has been checked, and what has not
+
+| Piece | Status |
+|---|---|
+| Open-loop load generator `loadgen/LoadGen.java`, including timed commands (`--at`) and the exit code | **Run.** Used for every scenario below. |
+| One shared rate limit across 3 instances | **Run** on 3 separate processes with a real Redis 7: a client with a 30-token bucket got exactly 30 answers out of 100 requests spread over the 3 instances (not 90). |
+| One instance killed (`kill -9`) and restarted under load | **Run** on the same 3 processes, calling them directly with no load balancer: only the requests sent to the dead instance failed (about a third while it was down), and traffic returned after the restart. |
+| Redis killed and restarted under load | **Run**: 0 of 1,000 requests failed. |
+| Kubernetes manifests in `deploy/k8s` | **Schema-checked only**: rendered with kustomize 5.4.3 and validated with kubeconform (strict) against the Kubernetes 1.29 and 1.31 schemas. Never applied to a cluster. |
+| Compose cluster file | **Parsed** with `docker compose config`. Never started. |
+| `nginx.conf`, the Docker image with a non-root user, the `cluster` profile's probe endpoints, `X-Served-By` inside the real Spring app | **Not run.** They are written to follow the documented behaviour; your first run of the steps below is their first test. |
+| Pod behaviour: probes, rolling restart, disruption budget, graceful shutdown | **Not run.** No Kubernetes in the build environment. |
+
+The three-process runs used the gateway's core classes (the same `ChatService`, `Gateway`, Redis limiter and cache) in a
+small HTTP wrapper, not the Spring Boot application itself.
+
+### Load generator (`loadgen/LoadGen.java`)
+
+A second tool next to `loadtest/LoadTest.java`. The old one is closed loop (workers wait for each reply), so when the gateway slows down it sends
+less and hides the queueing. This one is **open loop**: it sends `--rate` requests per second on a fixed schedule, and latency is measured
+from the moment each request was *supposed* to be sent. It can spread requests over several URLs, send headers (`--header=X-Require:reasoning`),
+run shell commands at chosen seconds (`--at=20=COMMAND`), and it reports who answered (`X-Served-By`), a per-second timeline, and exits with status 1
+if more than `--max-error-pct` of requests failed (429 is counted separately, not as failure).
+
+```
+java loadgen/LoadGen.java --url=http://localhost:8080/v1/chat --rate=100 --seconds=30 --out=loadgen-report.md --csv=loadgen-timeline.csv
+```
+
+The first second includes JVM warm-up on both sides, so look at the later seconds for steady state. `--prompts=20` reuses 20 prompts so the cache gets hits.
+
+### Three instances behind a load balancer (Docker Compose)
+
+```
+docker compose -f deploy/compose/docker-compose.cluster.yml up --build -d
+```
+
+The load balancer (nginx) is on port 8080, the instances on 8081, 8082 and 8083. Every response carries `X-Served-By: gateway1|gateway2|gateway3`.
+They share one Redis (rate limit and cache). The `cluster` profile turns on `/actuator/health/liveness` and `/readiness`, graceful shutdown, and
+makes only those paths and `/metrics` public when authentication is on.
+
+Failure scenarios, each with the load running through the load balancer (Windows Command Prompt, from the repo folder):
+
+```
+java loadgen\LoadGen.java --url=http://localhost:8080/v1/chat --rate=100 --seconds=40 --max-error-pct=1 "--at=10=docker compose -f deploy\compose\docker-compose.cluster.yml stop gateway2" "--at=25=docker compose -f deploy\compose\docker-compose.cluster.yml start gateway2"
+```
+
+Expect `gateway2` to stop appearing in "Who answered" between the two events, and few or no failures, because nginx moves a refused connection to another
+instance. A request that was already inside the stopped instance is not retried on purpose. (Not run: see the table above.)
+
+```
+java loadgen\LoadGen.java --url=http://localhost:8080/v1/chat --rate=100 --seconds=40 --prompts=20 --max-error-pct=1 "--at=10=docker compose -f deploy\compose\docker-compose.cluster.yml stop redis" "--at=25=docker compose -f deploy\compose\docker-compose.cluster.yml start redis"
+```
+
+Expect no failures while Redis is down: rate limits become per instance and the shared cache stops hitting until Redis is back.
+
+Provider failure on one instance (the admin endpoints act on the instance you call, so use its own port):
+
+```
+curl -X POST "http://localhost:8082/admin/providers/mock-a/failure-rate?value=1.0"
+```
+
+Stop everything with `docker compose -f deploy/compose/docker-compose.cluster.yml down`.
+
+### Kubernetes (Docker Desktop's built-in cluster)
+
+Turn it on in Docker Desktop: Settings, Kubernetes, Enable. Then, from the repo folder:
+
+```
+docker build -t modelmesh:phase5 .
+kubectl apply -k deploy/k8s
+kubectl apply -f deploy/k8s/optional/service-loadbalancer.yaml
+kubectl -n modelmesh get pods
+```
+
+Wait until all `modelmesh` pods show `1/1 Running`. The gateways are then on `http://localhost:8080`. What is in `deploy/k8s`:
+
+- `gateway.yaml`: 3 replicas, rolling updates that never remove a ready pod first (`maxUnavailable: 0`), startup, readiness and liveness probes,
+  a 5 s `preStop` sleep plus Spring's graceful shutdown inside a 40 s grace period, requests and limits, a non-root user, pods spread across nodes.
+  The pod name is sent back as `X-Served-By`.
+- `redis.yaml`: one Redis without persistence (a single point of failure for *sharing*, not for serving).
+- `pdb.yaml`: at least 2 gateway pods stay up during a node drain. `configmap.yaml`: the settings. `service.yaml`: the cluster-internal Service.
+- `optional/`: a CPU autoscaler (needs metrics-server), the LoadBalancer Service, and a Job that runs the load generator inside the cluster.
+- Secrets are never in these files. To turn authentication on or add the Anthropic key:
+  `kubectl -n modelmesh create secret generic modelmesh-secrets --from-literal=auth-enabled=true --from-literal=auth-keys=PUT_KEYS_HERE`
+  (use the same `tenant:role:sha256hex` format as in Security above), then `kubectl -n modelmesh rollout restart deployment/modelmesh`.
+
+Failure scenarios on Kubernetes:
+
+```
+java loadgen\LoadGen.java --url=http://localhost:8080/v1/chat --rate=100 --seconds=60 --max-error-pct=1 "--at=10=kubectl -n modelmesh rollout restart deployment/modelmesh"
+```
+
+A rolling restart under load: the goal is zero failed requests and a "Who answered" table that shows the old pod names leaving and new ones arriving.
+
+```
+java loadgen\LoadGen.java --url=http://localhost:8080/v1/chat --rate=100 --seconds=60 --prompts=20 --max-error-pct=1 "--at=10=kubectl -n modelmesh scale deployment redis --replicas=0" "--at=35=kubectl -n modelmesh scale deployment redis --replicas=1"
+```
+
+### Limits
+
+- The rate limit and cache are only shared while Redis is up; during an outage each instance enforces its own limit, so the total allowed rate is up to N times higher.
+- Provider on/off switches and chaos settings under `/admin` are per instance (in memory), not cluster-wide.
+- The circuit breaker and latency statistics are per instance; each instance learns on its own that a provider is down.
+- `/admin` is open when authentication is off. Anything beyond local use needs `mesh.auth.enabled=true`.
+- A single Redis pod is not highly available; a Redis Sentinel or cluster setup is outside this project.
+
 ## Try it
 
 Cache and rate limit (with authentication off, the default):
@@ -601,6 +710,7 @@ With authentication off, the admin endpoints are open: demos and load tests only
 | `mesh.routing.assumed-output-tokens` | `256` | output size assumed when estimating cost before a call |
 | `mesh.deadline.default-ms` | `0` | deadline for requests that send none (0 = none) |
 | `mesh.deadline.max-ms` | `0` | ceiling on any deadline (0 = none) |
+| `mesh.instance-id` | host name | name sent as the `X-Served-By` response header |
 | `mesh.resilience.timeout-ms` | `1000` | per-attempt timeout |
 | `mesh.resilience.max-attempts` | `3` | total tries per provider, including the first |
 | `mesh.resilience.initial-backoff-ms` | `100` | backoff before the first retry |

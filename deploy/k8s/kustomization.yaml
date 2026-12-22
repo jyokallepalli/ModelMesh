@@ -1,0 +1,10 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: modelmesh
+resources:
+  - namespace.yaml
+  - configmap.yaml
+  - redis.yaml
+  - gateway.yaml
+  - service.yaml
+  - pdb.yaml

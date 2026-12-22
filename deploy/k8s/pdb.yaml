@@ -1,0 +1,12 @@
+# During a node drain or upgrade, keep at least 2 gateway pods up.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: modelmesh
+  labels:
+    app.kubernetes.io/name: modelmesh
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: modelmesh

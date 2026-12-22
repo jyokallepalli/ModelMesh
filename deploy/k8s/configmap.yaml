@@ -1,0 +1,17 @@
+# Plain settings. Secrets (API keys, the Anthropic key) are NOT here: see the README, "Kubernetes".
+# Spring reads environment variables by name: MESH_RATELIMIT_CAPACITY is mesh.ratelimit.capacity.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: modelmesh-config
+  labels:
+    app.kubernetes.io/name: modelmesh
+data:
+  SPRING_PROFILES_ACTIVE: "cluster"
+  MESH_REDIS_HOST: "redis"
+  MESH_REDIS_PORT: "6379"
+  MESH_RATELIMIT_CAPACITY: "20"
+  MESH_RATELIMIT_REFILL_PER_SECOND: "10"
+  MESH_DEADLINE_DEFAULT_MS: "10000"
+  MESH_DEADLINE_MAX_MS: "30000"
+  JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=75"

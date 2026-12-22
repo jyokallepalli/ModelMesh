@@ -1,0 +1,20 @@
+# Optional. Makes the gateways reachable from your own machine on Docker Desktop's Kubernetes:
+# a Service of type LoadBalancer shows up on localhost:8080 and spreads requests over ALL the pods
+# (kubectl port-forward would pin you to one pod, which defeats a failure test).
+# Other clusters: kind and minikube need their own way to reach a Service (NodePort, minikube tunnel, ...).
+# Apply with: kubectl apply -n modelmesh -f deploy/k8s/optional/service-loadbalancer.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: modelmesh-lb
+  namespace: modelmesh
+  labels:
+    app.kubernetes.io/name: modelmesh
+spec:
+  type: LoadBalancer
+  selector:
+    app.kubernetes.io/name: modelmesh
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
